@@ -1,40 +1,73 @@
 # SPDX-FileCopyrightText: © 2024 Tiny Tapeout
 # SPDX-License-Identifier: Apache-2.0
 
+import random
+
 import cocotb
 from cocotb.clock import Clock
 from cocotb.triggers import ClockCycles
 
+CLKS_PER_BIT = 521
 
-@cocotb.test()
-async def test_project(dut):
-    dut._log.info("Start")
 
-    # Set the clock period to 10 us (100 KHz)
-    clock = Clock(dut.clk, 10, unit="us")
+def tx(dut):
+    return int(dut.uo_out.value) & 1
+
+
+def busy(dut):
+    return (int(dut.uo_out.value) >> 1) & 1
+
+
+async def reset(dut):
+    clock = Clock(dut.clk, 16, unit="ns")
     cocotb.start_soon(clock.start())
-
-    # Reset
-    dut._log.info("Reset")
     dut.ena.value = 1
     dut.ui_in.value = 0
     dut.uio_in.value = 0
     dut.rst_n.value = 0
     await ClockCycles(dut.clk, 10)
     dut.rst_n.value = 1
+    await ClockCycles(dut.clk, 10)
 
-    dut._log.info("Test project behavior")
 
-    # Set the input values you want to test
-    dut.ui_in.value = 20
-    dut.uio_in.value = 30
+async def uart_send(dut, byte):
+    dut.ui_in.value = byte
+    dut.uio_in.value = 1
+    await ClockCycles(dut.clk, 4)
+    dut.uio_in.value = 0
 
-    # Wait for one clock cycle to see the output values
-    await ClockCycles(dut.clk, 1)
 
-    # The following assersion is just an example of how to check the output values.
-    # Change it to match the actual expected output of your module:
-    assert dut.uo_out.value == 50
+async def uart_recv(dut):
+    while tx(dut) == 1:
+        await ClockCycles(dut.clk, 1)
+    await ClockCycles(dut.clk, CLKS_PER_BIT // 2)
+    assert tx(dut) == 0, "bad start bit"
+    byte = 0
+    for i in range(8):
+        await ClockCycles(dut.clk, CLKS_PER_BIT)
+        byte |= tx(dut) << i
+    await ClockCycles(dut.clk, CLKS_PER_BIT)
+    assert tx(dut) == 1, "bad stop bit"
+    return byte
 
-    # Keep testing the module by changing the input values, waiting for
-    # one or more clock cycles, and asserting the expected output values.
+
+@cocotb.test()
+async def test_idle(dut):
+    await reset(dut)
+    assert tx(dut) == 1
+    assert busy(dut) == 0
+
+
+@cocotb.test()
+async def test_uart_bytes(dut):
+    await reset(dut)
+    random.seed(1)
+    values = [0x55, 0xA5, 0x00, 0xFF] + [random.randrange(256) for _ in range(6)]
+    for v in values:
+        rx = cocotb.start_soon(uart_recv(dut))
+        await uart_send(dut, v)
+        got = await rx
+        assert got == v, f"sent {v:#04x}, got {got:#04x}"
+        while busy(dut):
+            await ClockCycles(dut.clk, 1)
+        dut._log.info(f"ok {v:#04x}")
