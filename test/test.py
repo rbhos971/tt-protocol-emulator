@@ -1579,3 +1579,119 @@ async def test_manchester_loopback_two_lanes(dut):
         await man_send(host, frame, lane=0)
         got = await rx
         assert got == frame, f"loopback got {[hex(b) for b in got]}"
+
+
+# ---------------------------------------------------------------- fetch pipeline: back-to-back hazards
+# The core fetches the next instruction while the current one executes, so a
+# conditional jump right after an instruction that changes its condition must see
+# the new value (forwarded), exactly as if each instruction ran on its own.
+
+
+async def run_hazard(dut, src, clkdiv=1, shift=None, linectrl=0, pushes=()):
+    host = await reset(dut)
+    prog = assemble(src)
+    await host.load(prog)
+    await host.cfg(CFG_CLKDIV, clkdiv)
+    await host.cfg(CFG_PINCTRL2, 1 | 1 << 4)
+    if shift is not None:
+        await host.cfg(CFG_SHIFTCTRL, shift)
+    if linectrl:
+        await host.cfg(CFG_LINECTRL, linectrl)
+    await host.cfg(CFG_EXECCTRL, prog.execctrl())
+    await host.restart()
+    for w in pushes:
+        await host.push(w)
+    await host.run()
+    return await host.pop(timeout=3000)
+
+
+COUNT_LOOP = """
+    {pre}
+    mov y, ~null
+loop:
+    jmp y-- body
+body:
+    {body}
+    jmp !osre loop
+    mov isr, ~y
+    push block
+park:
+    jmp park
+"""
+
+
+@cocotb.test()
+async def test_hazard_osre_after_out(dut):
+    """out then jmp !osre: the shift count from the out decides the jump (8 iterations, not 9)."""
+    for clkdiv in (1, 3):
+        n = await run_hazard(dut, COUNT_LOOP.format(pre="pull block", body="out null, 1"), clkdiv=clkdiv,
+                             shift=shiftctrl(pull_th=8), pushes=[0xA5A5])
+        assert n == 8, f"clkdiv {clkdiv}: loop ran {n} times"
+
+
+@cocotb.test()
+async def test_hazard_osre_after_autopull_empties_fifo(dut):
+    """An autopull that takes the last FIFO word ends the loop on the next jmp !osre."""
+    n = await run_hazard(dut, COUNT_LOOP.format(pre="", body="out null, 8"),
+                         shift=shiftctrl(autopull=1, pull_th=8), pushes=[0x1111, 0x2222])
+    assert n == 2, f"loop ran {n} times (one refill per word with pull_th 8)"
+
+
+@cocotb.test()
+async def test_hazard_osre_sees_due_stuff_bit(dut):
+    """USB stuffing: after the 6th 1 the stuff bit is due, so jmp !osre must loop once more to send it."""
+    n = await run_hazard(dut, COUNT_LOOP.format(pre="pull block", body="out pins, 1"),
+                         shift=shiftctrl(pull_th=6), linectrl=LC_STUFF_USB, pushes=[0x003F])
+    assert n == 7, f"loop ran {n} times (6 data bits + 1 stuff bit)"
+
+
+@cocotb.test()
+async def test_hazard_x_ne_y_after_set(dut):
+    """set x right before jmp x!=y uses the new x."""
+    src = """
+        set y, 5
+        set x, 5
+        jmp x!=y bad
+        set x, 1
+        jmp done
+    bad:
+        set x, 2
+    done:
+        mov isr, x
+        push block
+    park:
+        jmp park
+    """
+    assert await run_hazard(dut, src) == 1
+
+
+@cocotb.test()
+async def test_computed_jump_and_wrap(dut):
+    """out pc and mov pc land on the right instruction, and wrap still applies after them."""
+    src = """
+        pull block
+        out pc, 8
+        set x, 9
+    target:
+        mov isr, x
+        push block
+        mov x, ~null
+        mov pc, osr
+        set x, 7
+    t2:
+        set x, 3
+    .wrap_target
+        in x, 4
+    .wrap
+    """
+    prog = assemble(src)
+    host = await reset(dut)
+    await host.load(prog)
+    await host.cfg(CFG_SHIFTCTRL, shiftctrl(in_right=0, autopush=1, push_th=8))
+    await host.cfg(CFG_EXECCTRL, prog.execctrl())
+    await host.restart()
+    t, t2 = prog.labels["target"], prog.labels["t2"]
+    await host.push(t2 << 8 | t)
+    await host.run()
+    assert await host.pop(timeout=3000) == 0, "out pc skipped to target, x is still 0"
+    assert await host.pop(timeout=3000) == 0x33, "mov pc went to t2 (x=3), then the wrap repeats in x, 4"

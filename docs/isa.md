@@ -1,4 +1,4 @@
-# Protocol emulator: v5 ISA and host interface
+# Protocol emulator: v5.5 ISA and host interface
 
 ## Overview
 
@@ -6,7 +6,7 @@ Four independent programmable lanes share 8 GPIO pins (`uio[7:0]`). Each lane ha
 
 All lanes read the same synchronized GPIO inputs. When several lanes drive the same pin, the lowest-numbered lane with that pin's direction set to output wins.
 
-The core fetches instructions straight from the SRAM. The SRAM is addressed with the next PC, so the core still executes one instruction per tick with no branch penalty. Several programs can sit in the SRAM at once, and the host can start any of them by address. While the core runs it owns the SRAM; the host can read and write it only while the core is halted.
+The core has a two-stage fetch: the instruction that executes comes from a register, and the SRAM reads the one after it at the same time, so the SRAM access time is not in the execute path. The fetch address follows the program flow (fall-through, wrap, or the jump target), and conditional jumps are decided on the state the jump will see, forwarded from the instruction in front of it. So every instruction, taken jumps included, still takes exactly one tick (plus its delay). Two exceptions: a computed jump (`out pc` or `mov pc`) costs one extra clock at CLKDIV 1 (none if CLKDIV is 2 or more, or the computed jump has a delay), and `jmp pin` samples the pin one clock before the jump executes. Several programs can sit in the SRAM at once, and the host can start any of them by address. While the core runs it owns the SRAM; the host can read and write it only while the core is halted.
 
 The core executes one instruction per tick. A tick is every `CLKDIV` clock cycles (0 or 1 = every cycle). Inputs pass through a 2-flop synchronizer before the core sees them.
 
