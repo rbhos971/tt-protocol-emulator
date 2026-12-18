@@ -1,4 +1,4 @@
-"""Assembler for the protocol emulator core (v1 ISA). See docs/isa.md."""
+"""Assembler for the protocol emulator core (v2 ISA). See docs/isa.md."""
 
 import re
 import sys
@@ -10,7 +10,7 @@ OUT_DST = {"pins": 0, "x": 1, "y": 2, "null": 3, "pindirs": 4, "pc": 5}
 MOV_DST = {"pins": 0, "x": 1, "y": 2, "isr": 3, "osr": 4, "pindirs": 5, "pc": 6}
 MOV_SRC = {"pins": 0, "x": 1, "y": 2, "isr": 3, "osr": 4, "null": 5}
 SET_DST = {"pins": 0, "x": 1, "y": 2, "pindirs": 4}
-IMEM_SIZE = 32
+IMEM_SIZE = 256
 
 
 class AsmError(Exception):
@@ -18,15 +18,16 @@ class AsmError(Exception):
 
 
 class Program:
-    def __init__(self, words, side_set, wrap_bottom, wrap_top, labels):
+    def __init__(self, words, side_set, wrap_bottom, wrap_top, labels, origin=0):
+        self.origin = origin
         self.words = words
         self.side_set = side_set
         self.wrap_bottom = wrap_bottom
         self.wrap_top = wrap_top
         self.labels = labels
 
-    def execctrl(self, jmp_pin=0):
-        return (jmp_pin & 7) | (self.wrap_top << 3) | (self.wrap_bottom << 8)
+    def execctrl(self):
+        return self.wrap_top | (self.wrap_bottom << 8)
 
 
 def _num(tok, line):
@@ -38,6 +39,7 @@ def _num(tok, line):
 
 def assemble(text):
     side_set = 0
+    origin = 0
     lines = []
     labels = {}
     wrap_bottom = None
@@ -51,32 +53,38 @@ def assemble(text):
             if side_set not in (0, 1, 2):
                 raise AsmError(f"line {n}: .side_set must be 0, 1 or 2")
             continue
+        if s.startswith(".origin"):
+            if lines or labels:
+                raise AsmError(f"line {n}: .origin must come before any instruction or label")
+            origin = _num(s.split()[1], n)
+            continue
         if s == ".wrap_target":
-            wrap_bottom = len(lines)
+            wrap_bottom = origin + len(lines)
             continue
         if s == ".wrap":
-            wrap_top = len(lines) - 1
+            wrap_top = origin + len(lines) - 1
             continue
-        while ":" in s:
-            lab, s = s.split(":", 1)
-            lab = lab.strip()
+        while True:
+            m = re.match(r"^([a-z_][a-z0-9_]*)\s*:(?!:)\s*", s)
+            if not m:
+                break
+            lab, s = m.group(1), s[m.end():]
             if lab in labels:
                 raise AsmError(f"line {n}: duplicate label '{lab}'")
-            labels[lab] = len(lines)
-            s = s.strip()
+            labels[lab] = origin + len(lines)
         if s:
             lines.append((n, s))
-    if len(lines) > IMEM_SIZE:
-        raise AsmError(f"program has {len(lines)} instructions, max {IMEM_SIZE}")
+    if origin < 0 or origin + len(lines) > IMEM_SIZE:
+        raise AsmError(f"program at origin {origin} with {len(lines)} instructions does not fit in {IMEM_SIZE} words")
 
     words = []
     for n, s in lines:
         words.append(_encode(n, s, side_set, labels))
     if wrap_bottom is None:
-        wrap_bottom = 0
+        wrap_bottom = origin
     if wrap_top is None:
         wrap_top = IMEM_SIZE - 1
-    return Program(words, side_set, wrap_bottom, wrap_top, labels)
+    return Program(words, side_set, wrap_bottom, wrap_top, labels, origin)
 
 
 def _encode(n, s, side_set, labels):
@@ -90,7 +98,9 @@ def _encode(n, s, side_set, labels):
     if m:
         side = _num(m.group(1), n)
         s = s[: m.start()].strip()
-    max_delay = (1 << (5 - side_set)) - 1
+    is_jmp = s.split(None, 1)[0] == "jmp"
+    field = 2 if is_jmp else 5
+    max_delay = (1 << (field - side_set)) - 1
     if delay > max_delay:
         raise AsmError(f"line {n}: delay {delay} > max {max_delay} with .side_set {side_set}")
     if side is not None:
@@ -100,7 +110,7 @@ def _encode(n, s, side_set, labels):
             raise AsmError(f"line {n}: side value {side} too big")
     elif side_set:
         raise AsmError(f"line {n}: every instruction needs 'side' when .side_set is on")
-    df = ((side or 0) << (5 - side_set)) | delay
+    df = ((side or 0) << (field - side_set)) | delay
 
     parts = s.split(None, 1)
     mnem = parts[0]
@@ -133,7 +143,7 @@ def _encode(n, s, side_set, labels):
         addr = labels[target] if target in labels else _num(target, n)
         if not 0 <= addr < IMEM_SIZE:
             raise AsmError(f"line {n}: jump target out of range")
-        arg = (c << 5) | addr
+        return (df << 11) | (c << 8) | addr
     elif mnem == "wait":
         toks = rest.replace(",", " ").split()
         if len(toks) != 3 or toks[1] != "pin":
@@ -187,7 +197,7 @@ def main():
         prog = assemble(f.read())
     for w in prog.words:
         print(f"{w:04x}")
-    print(f"; side_set={prog.side_set} wrap_bottom={prog.wrap_bottom} wrap_top={prog.wrap_top}", file=sys.stderr)
+    print(f"; origin={prog.origin} side_set={prog.side_set} wrap_bottom={prog.wrap_bottom} wrap_top={prog.wrap_top}", file=sys.stderr)
 
 
 if __name__ == "__main__":

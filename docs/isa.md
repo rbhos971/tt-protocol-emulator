@@ -1,8 +1,10 @@
-# Protocol emulator core: v1 ISA and host interface
+# Protocol emulator core: v2 ISA and host interface
 
 ## Overview
 
-One programmable lane drives 8 GPIO pins (`uio[7:0]`). A host (the RP2350 on the demo board) loads a program of up to 32 16-bit instructions over a small SPI port, writes configuration registers, and talks to the program through two 4-entry 16-bit FIFOs.
+One programmable lane drives 8 GPIO pins (`uio[7:0]`). A host (the RP2350 on the demo board) loads programs into a 256 x 16-bit SRAM over a small SPI port, writes configuration registers, and talks to the running program through two 4-entry 16-bit FIFOs.
+
+The core fetches instructions straight from the SRAM. The SRAM is addressed with the next PC, so the core still executes one instruction per tick with no branch penalty. Several programs can sit in the SRAM at once, and the host can start any of them by address. While the core runs it owns the SRAM; the host can read and write it only while the core is halted.
 
 The core executes one instruction per tick. A tick is every `CLKDIV` clock cycles (0 or 1 = every cycle). Inputs pass through a 2-flop synchronizer before the core sees them.
 
@@ -24,11 +26,18 @@ The core executes one instruction per tick. A tick is every `CLKDIV` clock cycle
 [ op ] [ delay/side ] [ argument ]
 ```
 
-The 5-bit delay/side field holds `side_n` side-set bits (top) and the rest as delay. After an instruction completes, the core idles for `delay` ticks. Side-set values are driven every tick the instruction is current, including while it stalls.
+The 5-bit delay/side field holds `side_n` side-set bits (top) and the rest as delay. `jmp` needs 8 bits for its target, so it has only a 2-bit delay/side field:
+
+```
+15  13 12 11 10   8 7        0
+[000 ] [d/s] [cond] [ target ]
+```
+
+With `.side_set 0` that gives `jmp` a delay of 0-3, with `.side_set 1` one side bit and a delay of 0-1, and with `.side_set 2` two side bits and no delay. After an instruction completes, the core idles for `delay` ticks. Side-set values are driven every tick the instruction is current, including while it stalls.
 
 | op | Mnemonic | Argument | Behavior |
 |---|---|---|---|
-| 0 | `jmp cond, addr` | `[7:5]` cond, `[4:0]` addr | Jump if cond: always, `!x`, `x--`, `!y`, `y--`, `pin` (`jmp_pin`), `!osre`, `x!=y`. `x--`/`y--` test non-zero, then decrement. |
+| 0 | `jmp cond, addr` | `[10:8]` cond, `[7:0]` addr | Jump if cond: always, `!x`, `x--`, `!y`, `y--`, `pin` (`jmp_pin`), `!osre`, `x!=y`. `x--`/`y--` test non-zero, then decrement. |
 | 1 | `wait pol pin n` | `[7]` pol, `[2:0]` pin | Stall until GPIO n equals pol. |
 | 2 | `in src, bits` | `[7:5]` src, `[4:0]` bits | Shift bits from pins (at `in_base`), x, y, null, isr, osr into ISR. Autopush at `push_th`. |
 | 3 | `out dst, bits` | `[7:5]` dst, `[4:0]` bits | Shift bits out of OSR to pins (`out_base`, `out_count`), x, y, null, pindirs, pc. Autopull at `pull_th`. |
@@ -37,7 +46,7 @@ The 5-bit delay/side field holds `side_n` side-set bits (top) and the rest as de
 | 6 | `set dst, imm` | `[7:5]` dst, `[4:0]` imm | Write a 5-bit value to pins (`set_base`, `set_count`), x, y, pindirs. |
 | 7 | `nop` | | Nothing (useful with side-set and delay). |
 
-`.wrap_target` and `.wrap` set where execution loops back to without a `jmp`.
+`.wrap_target` and `.wrap` set where execution loops back to without a `jmp`. `.origin N` places a program at SRAM address N, so several programs can be loaded side by side.
 
 ## Configuration registers
 
@@ -45,9 +54,9 @@ The 5-bit delay/side field holds `side_n` side-set bits (top) and the rest as de
 |---|---|---|
 | 0 | CLKDIV | Ticks every N cycles (0/1 = every cycle) |
 | 1 | PINCTRL | `[2:0]` out_base, `[5:3]` set_base, `[8:6]` in_base, `[11:9]` side_base, `[13:12]` side_n |
-| 2 | EXECCTRL | `[2:0]` jmp_pin, `[7:3]` wrap_top, `[12:8]` wrap_bottom (reset: wrap_top = 31) |
+| 2 | EXECCTRL | `[7:0]` wrap_top, `[15:8]` wrap_bottom (reset: wrap_top = 255, wrap_bottom = 0) |
 | 3 | SHIFTCTRL | `[0]` out shift right, `[1]` in shift right, `[2]` autopull, `[3]` autopush, `[8:4]` pull_th, `[13:9]` push_th (0 = 16) |
-| 4 | PINCTRL2 | `[3:0]` out_count, `[7:4]` set_count |
+| 4 | PINCTRL2 | `[3:0]` out_count, `[7:4]` set_count, `[10:8]` jmp_pin |
 
 Pin groups wrap around modulo 8.
 
@@ -57,14 +66,15 @@ One command per CS_n frame, MSB first. Read data always comes back in bytes 3 an
 
 | Frame | Effect |
 |---|---|
-| `10 addr hi lo` | Write instruction memory |
+| `10 addr hi lo` | Write an instruction (same as `70`) |
 | `20 reg hi lo` | Write config register |
-| `30` / `31` / `32` | Run / halt / restart (reset PC, registers, pins, FIFOs) |
+| `30` / `31` / `32` | Run / halt / restart at address 0 (reset PC, registers, pins, FIFOs) |
+| `33 addr` | Restart at `addr` |
 | `40 hi lo` | Push word into TX FIFO (dropped if full) |
 | `50 xx xx HI LO` | Pop RX FIFO (0 if empty) |
 | `60 xx xx ST xx` | Status: `[0]` tx empty, `[1]` tx full, `[2]` rx empty, `[3]` rx full, `[4]` running |
-| `70 addr hi lo` | Write SRAM word |
-| `71 addr xx HI LO` | Read SRAM word |
+| `70 addr hi lo` | Write SRAM word (core halted) |
+| `71 addr xx HI LO` | Read SRAM word (core halted) |
 
 ## Assembler
 

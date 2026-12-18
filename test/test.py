@@ -66,7 +66,7 @@ class Host:
 
     async def load(self, prog):
         for i, w in enumerate(prog.words):
-            await self.xfer([0x10, i, w >> 8, w & 0xFF])
+            await self.xfer([0x10, prog.origin + i, w >> 8, w & 0xFF])
 
     async def cfg(self, reg, val):
         await self.xfer([0x20, reg, val >> 8, val & 0xFF])
@@ -79,6 +79,9 @@ class Host:
 
     async def restart(self):
         await self.xfer([0x32])
+
+    async def restart_at(self, addr):
+        await self.xfer([0x33, addr])
 
     async def status(self):
         return (await self.xfer([0x60, 0, 0, 0]))[3]
@@ -284,3 +287,132 @@ async def test_halt_freezes_pins(dut):
     await ClockCycles(dut.clk, 1000)
     assert int(dut.uio_out.value) == a, "pins changed while halted"
     assert not (await host.status()) & ST_RUN
+
+
+async def measure_pulses(dut, pin_idx, n):
+    widths = []
+    cur = pin(dut, pin_idx)
+    while pin(dut, pin_idx) == cur:
+        await ClockCycles(dut.clk, 1)
+    for _ in range(n):
+        level = pin(dut, pin_idx)
+        w = 0
+        while pin(dut, pin_idx) == level:
+            await ClockCycles(dut.clk, 1)
+            w += 1
+        widths.append((level, w))
+    return widths
+
+
+@cocotb.test()
+async def test_jmp_side_and_delay(dut):
+    host = await reset(dut)
+    prog = assemble("""
+    .side_set 1
+        set pindirs, 1 side 0
+    .wrap_target
+    loop:
+        nop side 1 [3]
+        jmp loop side 0 [1]
+    .wrap
+    """)
+    await host.load(prog)
+    await host.cfg(CFG_CLKDIV, 10)
+    await host.cfg(CFG_PINCTRL, pinctrl(side_base=0, set_base=0, side_n=1))
+    await host.cfg(CFG_PINCTRL2, 1 | 1 << 4)
+    await host.cfg(CFG_EXECCTRL, prog.execctrl())
+    await host.restart()
+    await host.run()
+    widths = await measure_pulses(dut, 0, 6)
+    for level, w in widths:
+        want = 40 if level else 20
+        assert w == want, f"level {level} lasted {w} cycles, want {want}: {widths}"
+
+
+@cocotb.test()
+async def test_long_program_from_sram(dut):
+    host = await reset(dut)
+    src = ".wrap_target\n    pull block\n" + "    nop\n" * 150 + "    mov isr, ::osr\n    push block\n.wrap\n"
+    prog = assemble(src)
+    assert len(prog.words) == 153
+    await host.load(prog)
+    await host.cfg(CFG_EXECCTRL, prog.execctrl())
+    await host.restart()
+    await host.run()
+    for v in (0x0001, 0x8000, 0x1234):
+        await host.push(v)
+        got = await host.pop()
+        want = int(f"{v:016b}"[::-1], 2)
+        assert got == want, f"sent {v:#06x}, got {got:#06x}, want {want:#06x}"
+
+
+@cocotb.test()
+async def test_jump_to_high_address(dut):
+    host = await reset(dut)
+    entry = assemble("    jmp 200\n")
+    far = assemble("""
+    .origin 200
+    .wrap_target
+    top:
+        pull block
+        mov x, !osr
+        mov isr, x
+        push block
+        jmp top
+    .wrap
+    """)
+    await host.load(entry)
+    await host.load(far)
+    await host.cfg(CFG_EXECCTRL, far.execctrl())
+    await host.restart()
+    await host.run()
+    for v in (0x0F0F, 0x0000):
+        await host.push(v)
+        got = await host.pop()
+        assert got == (~v & 0xFFFF), f"sent {v:#06x}, got {got:#06x}"
+
+
+@cocotb.test()
+async def test_switch_resident_programs(dut):
+    host = await reset(dut)
+    uart = fw("uart_tx.pe")
+    echo = assemble("""
+    .origin 100
+    .wrap_target
+        pull block
+        mov isr, ~osr
+        push block
+    .wrap
+    """)
+    await host.load(uart)
+    await host.load(echo)
+
+    async def start_uart():
+        await host.halt()
+        await host.cfg(CFG_CLKDIV, 65)
+        await host.cfg(CFG_PINCTRL, pinctrl())
+        await host.cfg(CFG_PINCTRL2, 1 | 1 << 4)
+        await host.cfg(CFG_SHIFTCTRL, shiftctrl(out_right=1))
+        await host.cfg(CFG_EXECCTRL, uart.execctrl())
+        await host.restart_at(uart.origin)
+        await host.run()
+        await ClockCycles(dut.clk, 4 * 65)
+
+    async def uart_roundtrip(b):
+        rx = cocotb.start_soon(uart_recv(dut, 65 * 8))
+        await host.push(b)
+        assert await rx == b
+
+    await start_uart()
+    await uart_roundtrip(0x4B)
+
+    await host.halt()
+    await host.cfg(CFG_CLKDIV, 0)
+    await host.cfg(CFG_EXECCTRL, echo.execctrl())
+    await host.restart_at(echo.origin)
+    await host.run()
+    await host.push(0x00FF)
+    assert await host.pop() == 0xFF00
+
+    await start_uart()
+    await uart_roundtrip(0xD2)

@@ -1,20 +1,21 @@
-<!---
-
-This file is used to generate your project datasheet. Please fill in the information below and delete any unused
-sections.
-
-You can also include images in this folder and reference them in the markdown. Each image must be less than
-512 kb in size, and the combined size of all images must be less than 1 MB.
--->
-
 ## How it works
 
-Explain how your project works
+A programmable protocol emulator. Instead of fixed UART/SPI/I2C blocks, the chip has a small programmable "lane" that runs firmware to bit-bang protocols on 8 GPIO pins.
+
+- **Lane core:** runs programs of up to 256 16-bit instructions straight from an IHP SRAM macro. Instructions: `jmp`, `wait`, `in`, `out`, `push`/`pull`, `mov`, `set`, `nop`, with per-instruction delay and side-set, a clock divider, a shift-in and a shift-out register with autopush/autopull, and 4-deep TX/RX FIFOs.
+- **Host port:** an SPI target on `ui[0..2]`/`uo[7]` lets a host (the RP2350 on the demo board) load programs, write config registers, start/stop the core, and exchange data through the FIFOs.
+- **Program SRAM:** an IHP 256x16 SRAM macro. Several programs can be loaded at once and started by address (`33 addr`), so the chip can switch protocols without reloading.
+
+The full ISA, config registers and host commands are in [isa.md](isa.md). Programs are written in assembly and built with `tools/peasm.py`.
 
 ## How to test
 
-Explain how to use your project
+1. Hold `HOST_CS_N` (`ui[0]`) high and reset the chip.
+2. Over the host SPI port (mode 0, SCK below clk/8), load a program from `firmware/` into the SRAM with `10 addr hi lo` frames, set the config registers with `20 reg hi lo`, then send `32` (restart) and `30` (run).
+3. Push data with `40 hi lo` and read results with `50 00 00 00 00`.
+
+Example: `firmware/uart_tx.pe` with CLKDIV = 65 at 60 MHz sends 115200-baud UART on GPIO0. Every byte pushed comes out as an 8N1 frame on `uio[0]` (mirrored on `uo[0]`).
 
 ## External hardware
 
-List external hardware used in your project (e.g. PMOD, LED display, etc), if any
+A host to drive the SPI port (the demo board's RP2350). Whatever the protocol needs on the GPIO side: for example a USB-UART adapter for UART, or an SPI device for the SPI controller firmware.

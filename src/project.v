@@ -18,9 +18,8 @@ module tt_um_rbhos971_protoemu (
 
   wire run;
   wire restart;
-  wire imem_we;
-  wire [4:0] imem_waddr;
-  wire [15:0] imem_wdata;
+  wire [7:0] start_pc;
+  wire [7:0] imem_addr;
   wire cfg_we;
   wire [2:0] cfg_addr;
   wire [15:0] cfg_wdata;
@@ -34,11 +33,15 @@ module tt_um_rbhos971_protoemu (
   wire rxf_empty;
   wire hmiso;
 
-  wire sram_men;
-  wire sram_wen;
-  wire [7:0] sram_addr;
-  wire [15:0] sram_din;
+  wire h_men;
+  wire h_wen;
+  wire [7:0] h_addr;
+  wire [15:0] h_din;
   wire [15:0] sram_dout;
+
+  wire sram_men = run ? 1'b1 : h_men;
+  wire sram_wen = run ? 1'b0 : h_wen;
+  wire [7:0] sram_addr = run ? imem_addr : h_addr;
 
   reg [7:0] pin_s1;
   reg [7:0] pin_s2;
@@ -59,9 +62,7 @@ module tt_um_rbhos971_protoemu (
       .hmiso(hmiso),
       .run(run),
       .restart(restart),
-      .imem_we(imem_we),
-      .imem_waddr(imem_waddr),
-      .imem_wdata(imem_wdata),
+      .start_pc(start_pc),
       .cfg_we(cfg_we),
       .cfg_addr(cfg_addr),
       .cfg_wdata(cfg_wdata),
@@ -73,10 +74,10 @@ module tt_um_rbhos971_protoemu (
       .rxf_rdata(rxf_rdata),
       .rxf_full(rxf_full),
       .rxf_empty(rxf_empty),
-      .sram_men(sram_men),
-      .sram_wen(sram_wen),
-      .sram_addr(sram_addr),
-      .sram_din(sram_din),
+      .sram_men(h_men),
+      .sram_wen(h_wen),
+      .sram_addr(h_addr),
+      .sram_din(h_din),
       .sram_dout(sram_dout)
   );
 
@@ -85,9 +86,9 @@ module tt_um_rbhos971_protoemu (
       .rst_n(rst_n),
       .run(run),
       .restart(restart),
-      .imem_we(imem_we),
-      .imem_waddr(imem_waddr),
-      .imem_wdata(imem_wdata),
+      .start_pc(start_pc),
+      .imem_addr(imem_addr),
+      .imem_rdata(sram_dout),
       .cfg_we(cfg_we),
       .cfg_addr(cfg_addr),
       .cfg_wdata(cfg_wdata),
@@ -110,7 +111,7 @@ module tt_um_rbhos971_protoemu (
       .A_WEN(sram_wen),
       .A_REN(sram_men & ~sram_wen),
       .A_ADDR(sram_addr),
-      .A_DIN(sram_din),
+      .A_DIN(h_din),
       .A_DLY(1'b1),
       .A_DOUT(sram_dout),
       .A_BM(16'hFFFF),

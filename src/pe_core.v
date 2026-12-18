@@ -5,9 +5,9 @@ module pe_core (
     input wire rst_n,
     input wire run,
     input wire restart,
-    input wire imem_we,
-    input wire [4:0] imem_waddr,
-    input wire [15:0] imem_wdata,
+    input wire [7:0] start_pc,
+    output wire [7:0] imem_addr,
+    input wire [15:0] imem_rdata,
     input wire cfg_we,
     input wire [2:0] cfg_addr,
     input wire [15:0] cfg_wdata,
@@ -24,7 +24,6 @@ module pe_core (
     output reg [7:0] pins_oe
 );
 
-  reg [15:0] imem [0:31];
   reg [15:0] clkdiv;
   reg [15:0] pinctrl;
   reg [15:0] execctrl;
@@ -36,9 +35,8 @@ module pe_core (
   wire [2:0] in_base = pinctrl[8:6];
   wire [2:0] side_base = pinctrl[11:9];
   wire [1:0] side_n = pinctrl[13:12];
-  wire [2:0] jmp_pin = execctrl[2:0];
-  wire [4:0] wrap_top = execctrl[7:3];
-  wire [4:0] wrap_bot = execctrl[12:8];
+  wire [7:0] wrap_top = execctrl[7:0];
+  wire [7:0] wrap_bot = execctrl[15:8];
   wire out_right = shiftctrl[0];
   wire in_right = shiftctrl[1];
   wire autopull = shiftctrl[2];
@@ -47,8 +45,10 @@ module pe_core (
   wire [4:0] push_th = (shiftctrl[13:9] == 5'd0 || shiftctrl[13:9] > 5'd16) ? 5'd16 : shiftctrl[13:9];
   wire [3:0] out_cnt = pinctrl2[3:0];
   wire [3:0] set_cnt = pinctrl2[7:4];
+  wire [2:0] jmp_pin = pinctrl2[10:8];
 
-  reg [4:0] pc;
+  reg [7:0] pc;
+  reg primed;
   reg [4:0] dly;
   reg [15:0] x;
   reg [15:0] y;
@@ -59,7 +59,7 @@ module pe_core (
   reg [15:0] divcnt;
 
   wire tick = (clkdiv <= 16'd1) || (divcnt >= clkdiv - 16'd1);
-  wire active = run && tick;
+  wire active = run && primed && tick;
 
   wire [15:0] txf_rdata;
   reg txf_pop;
@@ -129,24 +129,25 @@ module pe_core (
     end
   endfunction
 
-  wire [15:0] instr = imem[pc];
+  wire [15:0] instr = imem_rdata;
   wire [2:0] op = instr[15:13];
-  wire [4:0] df = instr[12:8];
+  wire is_jmp = (op == 3'd0);
+  wire [4:0] df = is_jmp ? {instr[12:11], 3'd0} : instr[12:8];
   wire [7:0] arg = instr[7:0];
   wire [4:0] nbits = (arg[4:0] == 5'd0 || arg[4:0] > 5'd16) ? 5'd16 : arg[4:0];
-  wire [4:0] next_pc = (pc == wrap_top) ? wrap_bot : pc + 5'd1;
+  wire [7:0] next_pc = (pc == wrap_top) ? wrap_bot : pc + 8'd1;
 
   reg [4:0] delay;
   reg [1:0] side_val;
   always @(*) begin
     case (side_n)
-      2'd1: begin side_val = {1'b0, df[4]}; delay = {1'b0, df[3:0]}; end
-      2'd2: begin side_val = df[4:3]; delay = {2'b0, df[2:0]}; end
-      default: begin side_val = 2'd0; delay = df; end
+      2'd1: begin side_val = {1'b0, df[4]}; delay = is_jmp ? {4'd0, df[3]} : {1'b0, df[3:0]}; end
+      2'd2: begin side_val = df[4:3]; delay = is_jmp ? 5'd0 : {2'b0, df[2:0]}; end
+      default: begin side_val = 2'd0; delay = is_jmp ? {3'd0, df[4:3]} : df; end
     endcase
   end
 
-  reg [4:0] pc_n;
+  reg [7:0] pc_n;
   reg [4:0] dly_n;
   reg [15:0] x_n;
   reg [15:0] y_n;
@@ -158,7 +159,7 @@ module pe_core (
   reg [7:0] oe_n;
   reg stall;
   reg jump;
-  reg [4:0] jtarget;
+  reg [7:0] jtarget;
   reg cond;
   reg refill;
   reg [15:0] src;
@@ -181,7 +182,7 @@ module pe_core (
     rxf_wdata = isr;
     stall = 1'b0;
     jump = 1'b0;
-    jtarget = 5'd0;
+    jtarget = 8'd0;
     cond = 1'b0;
     refill = 1'b0;
     src = 16'd0;
@@ -193,7 +194,7 @@ module pe_core (
       end else begin
         case (op)
           3'd0: begin
-            case (arg[7:5])
+            case (instr[10:8])
               3'd0: cond = 1'b1;
               3'd1: cond = (x == 16'd0);
               3'd2: begin cond = (x != 16'd0); x_n = x - 16'd1; end
@@ -204,7 +205,7 @@ module pe_core (
               default: cond = (x != y);
             endcase
             jump = cond;
-            jtarget = arg[4:0];
+            jtarget = arg;
           end
           3'd1: begin
             stall = (pins_in[arg[2:0]] != arg[7]);
@@ -257,7 +258,7 @@ module pe_core (
                 3'd1: x_n = data;
                 3'd2: y_n = data;
                 3'd4: oe_n = wpins(pins_oe, out_base, out_cnt, data);
-                3'd5: begin jump = 1'b1; jtarget = data[4:0]; end
+                3'd5: begin jump = 1'b1; jtarget = data[7:0]; end
                 default: ;
               endcase
             end
@@ -305,7 +306,7 @@ module pe_core (
               3'd3: begin isr_n = data; isc_n = 5'd0; end
               3'd4: begin osr_n = data; osc_n = 5'd0; end
               3'd5: oe_n = wpins(pins_oe, out_base, out_cnt, data);
-              3'd6: begin jump = 1'b1; jtarget = data[4:0]; end
+              3'd6: begin jump = 1'b1; jtarget = data[7:0]; end
               default: ;
             endcase
           end
@@ -340,15 +341,13 @@ module pe_core (
     end
   end
 
-  always @(posedge clk) begin
-    if (imem_we) imem[imem_waddr] <= imem_wdata;
-  end
+  assign imem_addr = pc_n;
 
   always @(posedge clk) begin
     if (!rst_n) begin
       clkdiv <= 16'd0;
       pinctrl <= 16'd0;
-      execctrl <= 16'h00F8;
+      execctrl <= 16'h00FF;
       shiftctrl <= 16'h0003;
       pinctrl2 <= 16'd0;
     end else if (cfg_we) begin
@@ -365,7 +364,8 @@ module pe_core (
 
   always @(posedge clk) begin
     if (!rst_n || restart) begin
-      pc <= 5'd0;
+      pc <= restart ? start_pc : 8'd0;
+      primed <= 1'b0;
       dly <= 5'd0;
       x <= 16'd0;
       y <= 16'd0;
@@ -377,7 +377,8 @@ module pe_core (
       pins_out <= 8'd0;
       pins_oe <= 8'd0;
     end else begin
-      if (run) divcnt <= tick ? 16'd0 : divcnt + 16'd1;
+      primed <= run;
+      if (run && primed) divcnt <= tick ? 16'd0 : divcnt + 16'd1;
       pc <= pc_n;
       dly <= dly_n;
       x <= x_n;
@@ -391,6 +392,6 @@ module pe_core (
     end
   end
 
-  wire _unused = &{pinctrl[15:14], execctrl[15:13], shiftctrl[15:14], pinctrl2[15:8], 1'b0};
+  wire _unused = &{pinctrl[15:14], shiftctrl[15:14], pinctrl2[15:11], 1'b0};
 
 endmodule

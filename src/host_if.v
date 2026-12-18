@@ -9,9 +9,7 @@ module host_if (
     output wire hmiso,
     output reg run,
     output reg restart,
-    output reg imem_we,
-    output reg [4:0] imem_waddr,
-    output reg [15:0] imem_wdata,
+    output reg [7:0] start_pc,
     output reg cfg_we,
     output reg [2:0] cfg_addr,
     output reg [15:0] cfg_wdata,
@@ -69,9 +67,7 @@ module host_if (
     if (!rst_n) begin
       run <= 1'b0;
       restart <= 1'b0;
-      imem_we <= 1'b0;
-      imem_waddr <= 5'd0;
-      imem_wdata <= 16'd0;
+      start_pc <= 8'd0;
       cfg_we <= 1'b0;
       cfg_addr <= 3'd0;
       cfg_wdata <= 16'd0;
@@ -93,7 +89,6 @@ module host_if (
       rd_wait <= 2'd0;
     end else begin
       restart <= 1'b0;
-      imem_we <= 1'b0;
       cfg_we <= 1'b0;
       txf_push <= 1'b0;
       rxf_pop <= 1'b0;
@@ -116,7 +111,10 @@ module host_if (
               case (nb)
                 8'h30: run <= 1'b1;
                 8'h31: run <= 1'b0;
-                8'h32: restart <= 1'b1;
+                8'h32: begin
+                  restart <= 1'b1;
+                  start_pc <= 8'd0;
+                end
                 8'h50: begin
                   resp <= rxf_empty ? 16'd0 : rxf_rdata;
                   rxf_pop <= ~rxf_empty;
@@ -127,6 +125,10 @@ module host_if (
             end
             3'd1: begin
               b1 <= nb;
+              if (cmd == 8'h33) begin
+                restart <= 1'b1;
+                start_pc <= nb;
+              end
               if (cmd == 8'h71) begin
                 sram_men <= 1'b1;
                 sram_addr <= nb;
@@ -142,17 +144,12 @@ module host_if (
             end
             3'd3: begin
               case (cmd)
-                8'h10: begin
-                  imem_we <= 1'b1;
-                  imem_waddr <= b1[4:0];
-                  imem_wdata <= {b2, nb};
-                end
                 8'h20: begin
                   cfg_we <= 1'b1;
                   cfg_addr <= b1[2:0];
                   cfg_wdata <= {b2, nb};
                 end
-                8'h70: begin
+                8'h10, 8'h70: begin
                   sram_men <= 1'b1;
                   sram_wen <= 1'b1;
                   sram_addr <= b1;
