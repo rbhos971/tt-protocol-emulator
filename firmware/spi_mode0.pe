@@ -1,0 +1,9 @@
+; SPI controller, mode 0, MSB first, 8-bit frames. 4 ticks per SCK period.
+; side_base = SCK, out_base = MOSI, in_base = MISO, set_base = SCK (set_count 2 covers SCK and MOSI).
+; Shift left, autopull and autopush at 8 bits. Host writes byte << 8.
+.side_set 1
+    set pindirs, 3 side 0
+.wrap_target
+    out pins, 1 side 0 [1]
+    in pins, 1 side 1 [1]
+.wrap
