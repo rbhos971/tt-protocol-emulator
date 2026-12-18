@@ -31,6 +31,7 @@ module tt_um_rbhos971_protoemu (
   wire [15:0] rxf_rdata;
   wire rxf_full;
   wire rxf_empty;
+  wire stuff_err;
   wire hmiso;
 
   wire h_men;
@@ -74,6 +75,7 @@ module tt_um_rbhos971_protoemu (
       .rxf_rdata(rxf_rdata),
       .rxf_full(rxf_full),
       .rxf_empty(rxf_empty),
+      .stuff_err(stuff_err),
       .sram_men(h_men),
       .sram_wen(h_wen),
       .sram_addr(h_addr),
@@ -102,7 +104,8 @@ module tt_um_rbhos971_protoemu (
       .rxf_empty(rxf_empty),
       .pins_in(pin_s2),
       .pins_out(pins_out),
-      .pins_oe(pins_oe)
+      .pins_oe(pins_oe),
+      .stuff_err_o(stuff_err)
   );
 
   RM_IHPSG13_1P_256x16_c2_bm_bist sram (

@@ -21,7 +21,8 @@ module pe_core (
     output wire rxf_empty,
     input wire [7:0] pins_in,
     output reg [7:0] pins_out,
-    output reg [7:0] pins_oe
+    output reg [7:0] pins_oe,
+    output wire stuff_err_o
 );
 
   reg [15:0] clkdiv;
@@ -31,6 +32,7 @@ module pe_core (
   reg [15:0] pinctrl2;
   reg [15:0] crcpoly;
   reg [1:0] crcsrc;
+  reg [3:0] linectrl;
 
   wire [2:0] out_base = pinctrl[2:0];
   wire [2:0] set_base = pinctrl[5:3];
@@ -48,6 +50,14 @@ module pe_core (
   wire [3:0] out_cnt = pinctrl2[3:0];
   wire [3:0] set_cnt = pinctrl2[7:4];
   wire [2:0] jmp_pin = pinctrl2[10:8];
+  wire lc_nrzi = linectrl[0];
+  wire lc_diff = linectrl[1];
+  wire [1:0] lc_stuff = linectrl[3:2];
+  wire lc_on = lc_nrzi || lc_diff || (lc_stuff != 2'd0);
+  wire tx_stuff_due = (lc_stuff == 2'd1) ? (tx_run == 3'd6) : (lc_stuff == 2'd2) ? (tx_run == 3'd5) : 1'b0;
+  wire tx_stuff_bit = (lc_stuff == 2'd2) ? ~tx_last : 1'b0;
+  wire rx_stuff_due = (lc_stuff == 2'd1) ? (rx_run == 3'd6) : (lc_stuff == 2'd2) ? (rx_run == 3'd5) : 1'b0;
+  wire rx_stuff_bit = (lc_stuff == 2'd2) ? ~rx_last : 1'b0;
 
   reg [7:0] pc;
   reg primed;
@@ -59,7 +69,16 @@ module pe_core (
   reg [4:0] isr_cnt;
   reg [4:0] osr_cnt;
   reg [15:0] crc;
+  reg tx_lvl;
+  reg tx_last;
+  reg [2:0] tx_run;
+  reg rx_prev;
+  reg rx_last;
+  reg [2:0] rx_run;
+  reg stuff_err;
   reg [15:0] divcnt;
+
+  assign stuff_err_o = stuff_err;
 
   wire tick = (clkdiv <= 16'd1) || (divcnt >= clkdiv - 16'd1);
   wire active = run && primed && tick;
@@ -177,6 +196,16 @@ module pe_core (
   reg [15:0] crc_n;
   reg crc_feed;
   reg crc_right;
+  reg tx_lvl_n;
+  reg tx_last_n;
+  reg [2:0] tx_run_n;
+  reg rx_prev_n;
+  reg rx_last_n;
+  reg [2:0] rx_run_n;
+  reg stuff_err_n;
+  reg coded;
+  reg raw;
+  reg line;
   reg [7:0] po_n;
   reg [7:0] oe_n;
   reg stall;
@@ -200,6 +229,16 @@ module pe_core (
     crc_n = crc;
     crc_feed = 1'b0;
     crc_right = 1'b0;
+    tx_lvl_n = tx_lvl;
+    tx_last_n = tx_last;
+    tx_run_n = tx_run;
+    rx_prev_n = rx_prev;
+    rx_last_n = rx_last;
+    rx_run_n = rx_run;
+    stuff_err_n = stuff_err;
+    coded = 1'b0;
+    raw = 1'b0;
+    line = 1'b0;
     po_n = pins_out;
     oe_n = pins_oe;
     txf_pop = 1'b0;
@@ -236,6 +275,7 @@ module pe_core (
             stall = (pins_in[arg[2:0]] != arg[7]);
           end
           3'd2: begin
+            coded = lc_on && (arg[7:5] == 3'd0) && (nbits == 5'd1);
             case (arg[7:5])
               3'd0: src = rpins(pins_in, in_base);
               3'd1: src = x;
@@ -245,13 +285,26 @@ module pe_core (
               default: src = 16'd0;
             endcase
             data = src & nmask(nbits);
+            if (coded) begin
+              raw = lc_nrzi ? (src[0] == rx_prev) : src[0];
+              rx_prev_n = src[0];
+              rx_last_n = raw;
+              if (lc_stuff == 2'd1) rx_run_n = raw ? rx_run + 3'd1 : 3'd0;
+              else rx_run_n = (rx_run == 3'd0 || raw != rx_last) ? 3'd1 : rx_run + 3'd1;
+              data = {15'd0, raw};
+            end
             crc_feed = (crcsrc == 2'd2);
             crc_right = in_right;
             if (in_right) isr_n = (isr >> nbits) | (data << (5'd16 - nbits));
             else isr_n = (isr << nbits) | data;
             cnt_sum = {1'b0, isr_cnt} + {1'b0, nbits};
             isc_n = (cnt_sum > 6'd16) ? 5'd16 : cnt_sum[4:0];
-            if (autopush && isc_n >= push_th) begin
+            if (coded && rx_stuff_due) begin
+              if (raw != rx_stuff_bit) stuff_err_n = 1'b1;
+              isr_n = isr;
+              isc_n = isr_cnt;
+              crc_feed = 1'b0;
+            end else if (autopush && isc_n >= push_th) begin
               if (rxf_full) begin
                 stall = 1'b1;
                 isr_n = isr;
@@ -265,8 +318,11 @@ module pe_core (
             end
           end
           3'd3: begin
+            coded = lc_on && (arg[7:5] == 3'd0) && (nbits == 5'd1);
             refill = autopull && (osr_cnt >= pull_th);
-            if (refill && txf_empty) begin
+            if (coded && tx_stuff_due) begin
+              raw = tx_stuff_bit;
+            end else if (refill && txf_empty) begin
               stall = 1'b1;
             end else begin
               src = refill ? txf_rdata : osr;
@@ -282,6 +338,7 @@ module pe_core (
               end
               cnt_sum = (refill ? 6'd0 : {1'b0, osr_cnt}) + {1'b0, nbits};
               osc_n = (cnt_sum > 6'd16) ? 5'd16 : cnt_sum[4:0];
+              raw = data[0];
               case (arg[7:5])
                 3'd0: po_n = wpins(pins_out, out_base, out_cnt, data);
                 3'd1: x_n = data;
@@ -290,6 +347,14 @@ module pe_core (
                 3'd5: begin jump = 1'b1; jtarget = data[7:0]; end
                 default: ;
               endcase
+            end
+            if (coded && !stall) begin
+              line = lc_nrzi ? (raw ? tx_lvl : ~tx_lvl) : raw;
+              tx_lvl_n = line;
+              tx_last_n = raw;
+              if (lc_stuff == 2'd1) tx_run_n = raw ? tx_run + 3'd1 : 3'd0;
+              else tx_run_n = (tx_run == 3'd0 || raw != tx_last) ? 3'd1 : tx_run + 3'd1;
+              po_n = wpins(pins_out, out_base, lc_diff ? 4'd2 : 4'd1, {14'd0, ~line, line});
             end
           end
           3'd4: begin
@@ -322,6 +387,7 @@ module pe_core (
               3'd3: src = isr;
               3'd4: src = osr;
               3'd6: src = crc;
+              3'd7: src = {15'd0, stuff_err};
               default: src = 16'd0;
             endcase
             case (arg[4:3])
@@ -346,6 +412,15 @@ module pe_core (
               3'd0: po_n = wpins(pins_out, set_base, set_cnt, {11'd0, arg[4:0]});
               3'd1: x_n = {11'd0, arg[4:0]};
               3'd2: y_n = {11'd0, arg[4:0]};
+              3'd3: begin
+                tx_lvl_n = arg[0];
+                rx_prev_n = arg[0];
+                tx_last_n = 1'b0;
+                rx_last_n = 1'b0;
+                tx_run_n = 3'd0;
+                rx_run_n = 3'd0;
+                if (arg[1]) stuff_err_n = 1'b0;
+              end
               3'd4: oe_n = wpins(pins_oe, set_base, set_cnt, {11'd0, arg[4:0]});
               default: ;
             endcase
@@ -364,6 +439,13 @@ module pe_core (
           rxf_push = 1'b0;
           po_n = pins_out;
           crc_n = crc;
+          tx_lvl_n = tx_lvl;
+          tx_last_n = tx_last;
+          tx_run_n = tx_run;
+          rx_prev_n = rx_prev;
+          rx_last_n = rx_last;
+          rx_run_n = rx_run;
+          stuff_err_n = stuff_err;
         end else begin
           if (crc_feed) crc_n = crc_step(crc, crcpoly, crc_right ? bitrev(data) : (data << (5'd16 - nbits)), nbits);
           pc_n = jump ? jtarget : next_pc;
@@ -385,6 +467,7 @@ module pe_core (
       pinctrl2 <= 16'd0;
       crcpoly <= 16'd0;
       crcsrc <= 2'd0;
+      linectrl <= 4'd0;
     end else if (cfg_we) begin
       case (cfg_addr)
         3'd0: clkdiv <= cfg_wdata;
@@ -394,6 +477,7 @@ module pe_core (
         3'd4: pinctrl2 <= cfg_wdata;
         3'd5: crcpoly <= cfg_wdata;
         3'd6: crcsrc <= cfg_wdata[1:0];
+        3'd7: linectrl <= cfg_wdata[3:0];
         default: ;
       endcase
     end
@@ -411,6 +495,13 @@ module pe_core (
       isr_cnt <= 5'd0;
       osr_cnt <= 5'd16;
       crc <= 16'd0;
+      tx_lvl <= 1'b1;
+      tx_last <= 1'b0;
+      tx_run <= 3'd0;
+      rx_prev <= 1'b1;
+      rx_last <= 1'b0;
+      rx_run <= 3'd0;
+      stuff_err <= 1'b0;
       divcnt <= 16'd0;
       pins_out <= 8'd0;
       pins_oe <= 8'd0;
@@ -426,6 +517,13 @@ module pe_core (
       isr_cnt <= isc_n;
       osr_cnt <= osc_n;
       crc <= crc_n;
+      tx_lvl <= tx_lvl_n;
+      tx_last <= tx_last_n;
+      tx_run <= tx_run_n;
+      rx_prev <= rx_prev_n;
+      rx_last <= rx_last_n;
+      rx_run <= rx_run_n;
+      stuff_err <= stuff_err_n;
       pins_out <= po_n;
       pins_oe <= oe_n;
     end

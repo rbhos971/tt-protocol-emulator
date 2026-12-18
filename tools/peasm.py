@@ -8,8 +8,8 @@ JMP_COND = {"": 0, "!x": 1, "x--": 2, "!y": 3, "y--": 4, "pin": 5, "!osre": 6, "
 IN_SRC = {"pins": 0, "x": 1, "y": 2, "null": 3, "isr": 6, "osr": 7}
 OUT_DST = {"pins": 0, "x": 1, "y": 2, "null": 3, "pindirs": 4, "pc": 5}
 MOV_DST = {"pins": 0, "x": 1, "y": 2, "isr": 3, "osr": 4, "pindirs": 5, "pc": 6, "crc": 7}
-MOV_SRC = {"pins": 0, "x": 1, "y": 2, "isr": 3, "osr": 4, "null": 5, "crc": 6}
-SET_DST = {"pins": 0, "x": 1, "y": 2, "pindirs": 4}
+MOV_SRC = {"pins": 0, "x": 1, "y": 2, "isr": 3, "osr": 4, "null": 5, "crc": 6, "status": 7}
+SET_DST = {"pins": 0, "x": 1, "y": 2, "coder": 3, "pindirs": 4}
 IMEM_SIZE = 256
 
 

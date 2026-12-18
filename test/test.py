@@ -741,3 +741,205 @@ async def test_crc_on_out_path_multibit(dut):
         crc = crc_reference(bytes([w >> 8, w & 0xFF]), 16, 0x1021, crc, False, False, 0)
         got = await host.pop()
         assert got == crc, f"after {w:#06x}: crc {got:#06x}, want {crc:#06x}"
+
+
+CFG_LINECTRL = 7
+LC_NRZI, LC_DIFF, LC_STUFF_USB, LC_STUFF_CAN = 1, 2, 1 << 2, 2 << 2
+ST_STUFF_ERR = 1 << 5
+
+
+def byte_bits(data, lsb_first):
+    out = []
+    for b in data:
+        out += [(b >> i) & 1 for i in (range(8) if lsb_first else range(7, -1, -1))]
+    return out
+
+
+def line_encode(bits, stuff=None, nrzi=False, level=1):
+    """Reference line coder: bit stuffing (USB: 0 after six 1s, CAN: complement after five equal), then NRZI."""
+    out = []
+    run, last = 0, 0
+    st = {"level": level}
+
+    def due():
+        return (stuff == "usb" and run == 6) or (stuff == "can" and run == 5)
+
+    def emit(raw):
+        nonlocal run, last
+        if stuff == "usb":
+            run = run + 1 if raw else 0
+        else:
+            run = 1 if (run == 0 or raw != last) else run + 1
+        last = raw
+        line = (st["level"] if raw else 1 - st["level"]) if nrzi else raw
+        st["level"] = line
+        out.append(line)
+
+    for b in bits:
+        if due():
+            emit(0 if stuff == "usb" else 1 - last)
+        emit(b)
+    if due():
+        emit(0 if stuff == "usb" else 1 - last)
+    return out
+
+
+async def capture_line(dut, nbits, bit_clks, idle=1, pin_idx=0):
+    while pin(dut, pin_idx) != idle:
+        await ClockCycles(dut.clk, 1)
+    while pin(dut, pin_idx) == idle:
+        await ClockCycles(dut.clk, 1)
+    await ClockCycles(dut.clk, bit_clks // 2)
+    out = []
+    for _ in range(nbits):
+        out.append((pin(dut, pin_idx), pin(dut, pin_idx + 1)))
+        await ClockCycles(dut.clk, bit_clks)
+    return out
+
+
+async def start_line_tx(dut, linectrl, out_right, clkdiv=30):
+    host = await reset(dut)
+    prog = assemble("""
+        set pindirs, 3
+        set pins, 1
+        set coder, 1
+    .wrap_target
+        out pins, 1 [7]
+    .wrap
+    """)
+    await host.load(prog)
+    await host.cfg(CFG_CLKDIV, clkdiv)
+    await host.cfg(CFG_PINCTRL, pinctrl(out_base=0, set_base=0))
+    await host.cfg(CFG_PINCTRL2, 1 | 2 << 4)
+    await host.cfg(CFG_SHIFTCTRL, shiftctrl(out_right=out_right, autopull=1, pull_th=8))
+    await host.cfg(CFG_LINECTRL, linectrl)
+    await host.cfg(CFG_EXECCTRL, prog.execctrl())
+    await host.restart()
+    return host
+
+
+async def send_line_tx(dut, host, words, nbits, bit_clks):
+    for w in words[:4]:
+        await host.push(w)
+    cap = cocotb.start_soon(capture_line(dut, nbits, bit_clks))
+    await host.run()
+    for w in words[4:]:
+        await host.push(w)
+    return await cap
+
+
+@cocotb.test()
+async def test_usb_nrzi_stuff_diff_tx(dut):
+    clkdiv = 30
+    host = await start_line_tx(dut, LC_NRZI | LC_DIFF | LC_STUFF_USB, out_right=1, clkdiv=clkdiv)
+    data = [0x80, 0xFF, 0xFF, 0x0F, 0x3F]
+    want = line_encode(byte_bits(data, True), stuff="usb", nrzi=True)
+    assert len(want) > 8 * len(data), "test data should need stuffing"
+    got = await send_line_tx(dut, host, data, len(want), 8 * clkdiv)
+    g = [p for p, _ in got]
+    assert g == want, f"D+ line first diff at {next(i for i in range(len(want)) if g[i] != want[i])}\n got  {''.join(map(str, g))}\n want {''.join(map(str, want))}"
+    assert all(m == 1 - p for p, m in got), "D- must be the complement of D+"
+
+
+@cocotb.test()
+async def test_can_stuff_tx(dut):
+    clkdiv = 30
+    host = await start_line_tx(dut, LC_STUFF_CAN, out_right=0, clkdiv=clkdiv)
+    data = [0x00, 0x00, 0xFF, 0x83, 0xE0]
+    want = line_encode(byte_bits(data, False), stuff="can")
+    assert len(want) > 8 * len(data)
+    got = await send_line_tx(dut, host, [b << 8 for b in data], len(want), 8 * clkdiv)
+    g = [p for p, _ in got]
+    assert g == want, f"line first diff at {next(i for i in range(len(want)) if g[i] != want[i])}\n got  {''.join(map(str, g))}\n want {''.join(map(str, want))}"
+
+
+async def start_line_rx(dut, linectrl, in_right, clkdiv=30):
+    host = await reset(dut)
+    dut.uio_in.value = 1
+    prog = assemble("""
+        set coder, 1
+        wait 0 pin 0
+        nop [3]
+    .wrap_target
+        in pins, 1 [7]
+    .wrap
+    """)
+    await host.load(prog)
+    await host.cfg(CFG_CLKDIV, clkdiv)
+    await host.cfg(CFG_PINCTRL, pinctrl(in_base=0))
+    await host.cfg(CFG_SHIFTCTRL, shiftctrl(in_right=in_right, autopush=1, push_th=8))
+    await host.cfg(CFG_LINECTRL, linectrl)
+    await host.cfg(CFG_EXECCTRL, prog.execctrl())
+    await host.restart()
+    await host.run()
+    await ClockCycles(dut.clk, 20 * clkdiv)
+    return host
+
+
+async def drive_line(dut, bits, bit_clks):
+    for b in bits:
+        dut.uio_in.value = b
+        await ClockCycles(dut.clk, bit_clks)
+    dut.uio_in.value = 1
+
+
+@cocotb.test()
+async def test_usb_nrzi_destuff_rx(dut):
+    clkdiv = 30
+    host = await start_line_rx(dut, LC_NRZI | LC_STUFF_USB, in_right=1, clkdiv=clkdiv)
+    data = [0x80, 0xFF, 0xFF, 0xA5, 0x3F, 0x00, 0x7E]
+    bits = line_encode(byte_bits(data, True), stuff="usb", nrzi=True)
+    drv = cocotb.start_soon(drive_line(dut, bits, 8 * clkdiv))
+    got = [(await host.pop(timeout=2000)) >> 8 for _ in data]
+    await drv
+    assert got == data, f"received {[hex(g) for g in got]}"
+    assert not (await host.status()) & ST_STUFF_ERR
+
+
+@cocotb.test()
+async def test_usb_stuff_error_detected(dut):
+    clkdiv = 30
+    host = await start_line_rx(dut, LC_NRZI | LC_STUFF_USB, in_right=1, clkdiv=clkdiv)
+    raw = byte_bits([0x80], True) + [1] * 7 + [0]
+    level, bits = 1, []
+    for b in raw:
+        level = level if b else 1 - level
+        bits.append(level)
+    await drive_line(dut, bits, 8 * clkdiv)
+    await ClockCycles(dut.clk, 100)
+    assert (await host.status()) & ST_STUFF_ERR, "seven 1s in a row must set the stuff error flag"
+
+
+@cocotb.test()
+async def test_crc_skips_stuff_bits(dut):
+    host = await reset(dut)
+    prog = assemble("""
+        set pindirs, 3
+        set pins, 1
+        set coder, 1
+        pull block
+        mov crc, osr
+        pull block
+    bit:
+        out pins, 1 [6]
+        jmp !osre bit
+        mov isr, crc
+        push block
+    park:
+        jmp park
+    """)
+    await host.load(prog)
+    await host.cfg(CFG_CLKDIV, 2)
+    await host.cfg(CFG_PINCTRL2, 1 | 2 << 4)
+    await host.cfg(CFG_SHIFTCTRL, shiftctrl(out_right=1, pull_th=16))
+    await host.cfg(CFG_CRCPOLY, 0x8005)
+    await host.cfg(CFG_CRCSRC, 1)
+    await host.cfg(CFG_LINECTRL, LC_NRZI | LC_STUFF_USB)
+    await host.cfg(CFG_EXECCTRL, prog.execctrl())
+    await host.restart()
+    await host.run()
+    await host.push(0xFFFF)
+    await host.push(0xFFFF)
+    got = await host.pop()
+    want = crc_reference(b"\xff\xff", 16, 0x8005, 0xFFFF, True, False, 0)
+    assert got == want, f"CRC over stuffed data {got:#06x}, want {want:#06x} (stuff bits must not count)"

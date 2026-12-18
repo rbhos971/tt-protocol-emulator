@@ -21,6 +21,7 @@ module host_if (
     input wire [15:0] rxf_rdata,
     input wire rxf_full,
     input wire rxf_empty,
+    input wire stuff_err,
     output reg sram_men,
     output reg sram_wen,
     output reg [7:0] sram_addr,
@@ -59,7 +60,7 @@ module host_if (
   reg [1:0] rd_wait;
 
   wire [7:0] nb = {sh, mosi_s[1]};
-  wire [7:0] status = {3'd0, run, rxf_full, rxf_empty, txf_full, txf_empty};
+  wire [7:0] status = {2'd0, stuff_err, run, rxf_full, rxf_empty, txf_full, txf_empty};
 
   assign hmiso = miso_sr[7];
 

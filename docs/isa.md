@@ -42,8 +42,8 @@ With `.side_set 0` that gives `jmp` a delay of 0-3, with `.side_set 1` one side 
 | 2 | `in src, bits` | `[7:5]` src, `[4:0]` bits | Shift bits from pins (at `in_base`), x, y, null, isr, osr into ISR. Autopush at `push_th`. |
 | 3 | `out dst, bits` | `[7:5]` dst, `[4:0]` bits | Shift bits out of OSR to pins (`out_base`, `out_count`), x, y, null, pindirs, pc. Autopull at `pull_th`. |
 | 4 | `push`/`pull [block|noblock]` | `[7]` pull, `[6]` block | Push ISR to RX FIFO and clear it, or pull TX FIFO into OSR. Non-blocking pull of an empty FIFO copies X. |
-| 5 | `mov dst, [op]src` | `[7:5]` dst, `[4:3]` op, `[2:0]` src | Copy with optional invert (`!`) or bit-reverse (`::`). dst: pins, x, y, isr, osr, pindirs, pc, crc. src: pins, x, y, isr, osr, null, crc. |
-| 6 | `set dst, imm` | `[7:5]` dst, `[4:0]` imm | Write a 5-bit value to pins (`set_base`, `set_count`), x, y, pindirs. |
+| 5 | `mov dst, [op]src` | `[7:5]` dst, `[4:3]` op, `[2:0]` src | Copy with optional invert (`!`) or bit-reverse (`::`). dst: pins, x, y, isr, osr, pindirs, pc, crc. src: pins, x, y, isr, osr, null, crc, status (`[0]` stuff error). |
+| 6 | `set dst, imm` | `[7:5]` dst, `[4:0]` imm | Write a 5-bit value to pins (`set_base`, `set_count`), x, y, pindirs, or coder (reset the line coder: NRZI level = `imm[0]`, stuff counters cleared, `imm[1]` also clears the stuff error). |
 | 7 | `nop` | | Nothing (useful with side-set and delay). |
 
 `.wrap_target` and `.wrap` set where execution loops back to without a `jmp`. `.origin N` places a program at SRAM address N, so several programs can be loaded side by side.
@@ -59,6 +59,7 @@ With `.side_set 0` that gives `jmp` a delay of 0-3, with `.side_set 1` one side 
 | 4 | PINCTRL2 | `[3:0]` out_count, `[7:4]` set_count, `[10:8]` jmp_pin |
 | 5 | CRCPOLY | CRC polynomial, left-aligned (see below) |
 | 6 | CRCSRC | `[1:0]` which bits feed the CRC: 0 none, 1 bits shifted by `out`, 2 bits shifted by `in` |
+| 7 | LINECTRL | `[0]` NRZI, `[1]` differential output, `[3:2]` bit stuffing: 0 off, 1 USB, 2 CAN |
 
 Pin groups wrap around modulo 8.
 
@@ -69,6 +70,17 @@ The lane has a 16-bit CRC register that updates as bits pass through the shift r
 Each bit `b` does `fb = crc[15] ^ b; crc = (crc << 1) ^ (fb ? CRCPOLY : 0)`. A CRC of width `w` is kept left-aligned: write `poly << (16 - w)` to CRCPOLY and `init << (16 - w)` to the CRC register, and read the result from its top `w` bits. Set the CRC with `mov crc, src`, read it with `mov dst, crc`. Reflected output and a final XOR (as in USB) are one `mov` with `::` or `~`.
 
 Tested against the standard check values: CRC-16/CCITT-FALSE, CRC-15/CAN, CRC-5/USB and CRC-16/USB.
+
+## Line coder
+
+When LINECTRL is non-zero, every 1-bit `out pins, 1` and `in pins, 1` goes through the line coder. Wider shifts and other sources and destinations are not affected.
+
+- **Bit stuffing.** USB mode inserts a 0 after six 1s; CAN mode inserts the opposite bit after five equal bits. When a stuff bit is due, `out` sends it without taking a bit from the OSR, and `in` drops it without shifting the ISR. With autopull/autopush (or `jmp !osre`) set to the frame width, byte boundaries take care of themselves and the bit timing of the loop does not change. A received stuff bit with the wrong value sets the sticky stuff error (host status bit 5, `mov dst, status`).
+- **NRZI** (USB convention): a 0 toggles the line, a 1 leaves it. Applied after stuffing on transmit and before destuffing on receive.
+- **Differential.** `out` also drives the complement on the next pin (`out_base + 1`), for USB D+/D-.
+- The CRC unit sees only data bits, never stuff bits, as CAN and USB require.
+
+Reset the coder at the start of each packet with `set coder, v`.
 
 ## Host SPI commands
 
@@ -82,7 +94,7 @@ One command per CS_n frame, MSB first. Read data always comes back in bytes 3 an
 | `33 addr` | Restart at `addr` |
 | `40 hi lo` | Push word into TX FIFO (dropped if full) |
 | `50 xx xx HI LO` | Pop RX FIFO (0 if empty) |
-| `60 xx xx ST xx` | Status: `[0]` tx empty, `[1]` tx full, `[2]` rx empty, `[3]` rx full, `[4]` running |
+| `60 xx xx ST xx` | Status: `[0]` tx empty, `[1]` tx full, `[2]` rx empty, `[3]` rx full, `[4]` running, `[5]` stuff error |
 | `70 addr hi lo` | Write SRAM word (core halted) |
 | `71 addr xx HI LO` | Read SRAM word (core halted) |
 
