@@ -18,6 +18,20 @@ jobs:
         with:
           pdk: ihp-sg13cmos5l # or ihp-sg13g2
 
+      - name: Debug unplaced cell
+        if: failure()
+        run: |
+          cd runs/wokwi || exit 0
+          ls -d */ | tail -5
+          echo "=== netlists mentioning _38308_"
+          for f in $(ls -t */*.nl.v */*.pnl.v 2>/dev/null | head -4); do echo "--- $f"; grep -n -B1 -A8 "_38308_ " "$f" | head -40; done
+          echo "=== DEF placement"
+          for f in $(ls -t */*.def 2>/dev/null | head -2); do echo "--- $f"; grep -n "_38308_" "$f" | head -5; done
+          echo "=== yosys synthesis cell stats"
+          for f in $(ls */reports/stat.rpt */*.stat.rpt 2>/dev/null | head -2); do echo "--- $f"; tail -60 "$f"; done
+          echo "=== masters used once or twice"
+          f=$(ls -t */*.nl.v | head -1); grep -oE "^\s+sg13[a-z0-9_]+|^\s+RM_[A-Za-z0-9_]+" "$f" | sort | uniq -c | sort -n | head -15
+
   precheck:
     needs: gds
     runs-on: ubuntu-26.04
