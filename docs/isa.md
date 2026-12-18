@@ -44,7 +44,7 @@ With `.side_set 0` that gives `jmp` a delay of 0-3, with `.side_set 1` one side 
 | 2 | `in src, bits` | `[7:5]` src, `[4:0]` bits | Shift bits from pins (at `in_base`), x, y, null, isr, osr into ISR. Autopush at `push_th`. |
 | 3 | `out dst, bits` | `[7:5]` dst, `[4:0]` bits | Shift bits out of OSR to pins (`out_base`, `out_count`), x, y, null, pindirs, pc. Autopull at `pull_th`. |
 | 4 | `push`/`pull [block|noblock]` | `[7]` pull, `[6]` block | Push ISR to RX FIFO and clear it, or pull TX FIFO into OSR. Non-blocking pull of an empty FIFO copies X. |
-| 5 | `mov dst, [op]src` | `[7:5]` dst, `[4:3]` op, `[2:0]` src | Copy with optional invert (`!`) or bit-reverse (`::`). dst: pins, x, y, isr, osr, pindirs, pc, crc. src: pins, x, y, isr, osr, null, crc, status (`[0]` stuff error). |
+| 5 | `mov dst, [op]src` | `[7:5]` dst, `[4:3]` op, `[2:0]` src | Copy with optional invert (`!`) or bit-reverse (`::`). dst: pins, x, y, isr, osr, pindirs, pc, crc. src: pins, x, y, isr, osr, null, crc, status (`[0]` stuff error, `[1]` Manchester end of frame). |
 | 6 | `set dst, imm` | `[7:5]` dst, `[4:0]` imm | Write a 5-bit value to pins (`set_base`, `set_count`), x, y, pindirs, or coder (reset the line coder: NRZI level = `imm[0]`, stuff counters cleared, `imm[1]` also clears the stuff error). |
 | 7 | `nop` | | Nothing (useful with side-set and delay). |
 
@@ -61,7 +61,7 @@ With `.side_set 0` that gives `jmp` a delay of 0-3, with `.side_set 1` one side 
 | 4 | PINCTRL2 | `[3:0]` out_count, `[7:4]` set_count, `[10:8]` jmp_pin |
 | 5 | CRCPOLY | CRC polynomial, left-aligned (see below) |
 | 6 | CRCSRC | `[1:0]` which bits feed the CRC: 0 none, 1 bits shifted by `out`, 2 bits shifted by `in` |
-| 7 | LINECTRL | `[0]` NRZI, `[1]` differential output, `[3:2]` bit stuffing: 0 off, 1 USB, 2 CAN |
+| 7 | LINECTRL | `[0]` NRZI, `[1]` differential output, `[3:2]` bit stuffing: 0 off, 1 USB, 2 CAN, `[4]` Manchester, `[9:5]` Manchester TX half-bit length in ticks, `[14:10]` Manchester RX holdoff in clocks |
 
 Pin groups wrap around modulo 8.
 
@@ -83,6 +83,10 @@ When LINECTRL is non-zero, every 1-bit `out pins, 1` and `in pins, 1` goes throu
 - The CRC unit sees only data bits, never stuff bits, as CAN and USB require.
 
 Reset the coder at the start of each packet with `set coder, v`.
+
+- **Manchester (IEEE 802.3 convention: 1 = low then high, 0 = high then low).** On transmit, `out pins, 1` drives the first half (the inverted bit) and starts a timer; after LINECTRL `[9:5]` ticks the coder drives the second half by itself while the program goes on. So one `out pins, 1 [n]` per bit is enough, and for 10BASE-T at 60 MHz (clkdiv 1) that is 6 ticks per bit with a half of 3. With differential output on, the next pin gets the complement (TD+/TD-).
+  On receive, a hardware decoder watches the `in_base` pin. The mid-bit edge gives the bit (rising = 1, falling = 0); after each edge the decoder ignores the line for LINECTRL `[14:10]` clocks, so the edges between equal bits are skipped. Set the holdoff to about 3/4 of a bit (5 clocks for 10 Mbit/s at 60 MHz). The clock is recovered from every bit, so there is no drift limit on the frame length. `in pins, 1` waits for the next decoded bit. When the line stops toggling for more than twice the holdoff after a frame, the end-of-frame flag (`mov dst, status` bit 1) is set and `in` stops waiting. `set coder, n` clears the decoder for the next frame.
+  `manchester_tx.pe` and `manchester_rx.pe` are the 10BASE-T physical layer. Preamble/SFD are just bytes pushed by the host, and the receiver hands every bit through, so the host finds the SFD. The CRC unit is 16 bits, so the 32-bit Ethernet FCS is computed by the host.
 
 ## Host SPI commands
 
