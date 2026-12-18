@@ -18,6 +18,17 @@ jobs:
         with:
           pdk: ihp-sg13cmos5l # or ihp-sg13g2
 
+      - name: Debug critical path
+        if: always()
+        run: |
+          cd runs/wokwi || exit 0
+          d=$(ls -d *-openroad-stapostpnr 2>/dev/null | tail -1)
+          echo "=== $d"
+          ls "$d/nom_slow_1p08V_125C/" | head -30
+          for f in "$d"/nom_slow_1p08V_125C/max*.rpt; do echo "##### $f"; head -c 60000 "$f"; done
+          echo "=== worst endpoints"
+          grep -hE "VIOLATED|slack" "$d"/nom_slow_1p08V_125C/*.rpt | head -40
+
   precheck:
     needs: gds
     runs-on: ubuntu-26.04
