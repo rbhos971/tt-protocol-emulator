@@ -416,3 +416,328 @@ async def test_switch_resident_programs(dut):
 
     await start_uart()
     await uart_roundtrip(0xD2)
+
+
+class I2CTarget:
+    """I2C target on an open-drain bus: SDA = GPIO0, SCL = GPIO1. 256-byte memory with a register pointer."""
+
+    def __init__(self, dut, addr=0x50, stretch_after_byte=None, stretch_clks=0):
+        self.dut = dut
+        self.addr = addr
+        self.mem = [0] * 256
+        self.ptr = 0
+        self.mode = "idle"
+        self.i = 0
+        self.byte = 0
+        self.rw = 0
+        self.first = True
+        self.ack = False
+        self.ctrl_ack = False
+        self.tx = 0
+        self.sda_low = False
+        self.scl_hold = 0
+        self.rx_bytes = 0
+        self.stretch_after_byte = stretch_after_byte
+        self.stretch_clks = stretch_clks
+        self.starts = 0
+        self.stops = 0
+
+    def _chip_low(self, i):
+        oe = int(self.dut.uio_oe.value)
+        out = int(self.dut.uio_out.value)
+        return ((oe >> i) & 1) and not ((out >> i) & 1)
+
+    def _load_tx(self):
+        self.tx = self.mem[self.ptr]
+        self.ptr = (self.ptr + 1) & 0xFF
+        self.sda_low = not ((self.tx >> 7) & 1)
+
+    async def run(self):
+        dut = self.dut
+        psda, pscl = 1, 1
+        while True:
+            await RisingEdge(dut.clk)
+            if self.scl_hold:
+                self.scl_hold -= 1
+            sda = 0 if (self._chip_low(0) or self.sda_low) else 1
+            scl = 0 if (self._chip_low(1) or self.scl_hold) else 1
+            dut.uio_in.value = sda | scl << 1
+            if scl and pscl and psda and not sda:
+                self.starts += 1
+                self.mode, self.i, self.byte, self.first = "addr", -1, 0, True
+                self.sda_low = False
+            elif scl and pscl and sda and not psda:
+                self.stops += 1
+                self.mode = "idle"
+                self.sda_low = False
+            elif scl and not pscl:
+                if self.mode in ("addr", "write") and 0 <= self.i < 8:
+                    self.byte = (self.byte << 1) | sda
+                elif self.mode == "read" and self.i == 8:
+                    self.ctrl_ack = (sda == 0)
+            elif pscl and not scl and self.mode != "idle":
+                self.i += 1
+                if self.mode in ("addr", "write"):
+                    if self.i == 8:
+                        b = self.byte & 0xFF
+                        if self.mode == "addr":
+                            self.ack = (b >> 1) == self.addr
+                            self.rw = b & 1
+                        else:
+                            self.ack = True
+                            if self.first:
+                                self.ptr = b
+                                self.first = False
+                            else:
+                                self.mem[self.ptr] = b
+                                self.ptr = (self.ptr + 1) & 0xFF
+                            self.rx_bytes += 1
+                        self.sda_low = self.ack
+                    elif self.i == 9:
+                        self.i, self.byte = 0, 0
+                        self.sda_low = False
+                        if not self.ack:
+                            self.mode = "idle"
+                        elif self.mode == "addr" and self.rw:
+                            self.mode = "read"
+                            self._load_tx()
+                        else:
+                            if self.mode == "write" and self.stretch_after_byte == self.rx_bytes:
+                                self.scl_hold = self.stretch_clks
+                            self.mode = "write"
+                elif self.mode == "read":
+                    if self.i < 8:
+                        self.sda_low = not ((self.tx >> (7 - self.i)) & 1)
+                    elif self.i == 8:
+                        self.sda_low = False
+                    else:
+                        if self.ctrl_ack:
+                            self.i = 0
+                            self._load_tx()
+                        else:
+                            self.mode = "idle"
+                            self.sda_low = False
+            psda, pscl = sda, scl
+
+
+class I2CController:
+    def __init__(self, host, prog, clkdiv):
+        self.host = host
+        self.lab = prog.labels
+        self.clkdiv = clkdiv
+
+    async def start(self):
+        await self.host.push(self.lab["start"] << 8)
+
+    async def stop(self):
+        await self.host.push(self.lab["stop"] << 8)
+        while not (await self.host.status()) & ST_TXE:
+            pass
+        await ClockCycles(self.host.dut.clk, 20 * self.clkdiv)
+
+    async def write(self, b):
+        await self.host.push(self.lab["write"] << 8 | b)
+        return (await self.host.pop()) & 1
+
+    async def read(self, nack=False):
+        await self.host.push(self.lab["read"] << 8 | (0x80 if nack else 0))
+        return (await self.host.pop()) & 0xFF
+
+    async def write_regs(self, addr, reg, data):
+        await self.start()
+        acks = [await self.write(addr << 1), await self.write(reg)]
+        for b in data:
+            acks.append(await self.write(b))
+        await self.stop()
+        return acks
+
+    async def read_regs(self, addr, reg, n):
+        await self.start()
+        acks = [await self.write(addr << 1), await self.write(reg)]
+        await self.start()
+        acks.append(await self.write(addr << 1 | 1))
+        out = [await self.read(nack=(k == n - 1)) for k in range(n)]
+        await self.stop()
+        return acks, out
+
+
+async def setup_i2c(dut, clkdiv=15, **target_kw):
+    host = await reset(dut)
+    target = I2CTarget(dut, **target_kw)
+    cocotb.start_soon(target.run())
+    prog = fw("i2c_controller.pe")
+    await host.load(prog)
+    await host.cfg(CFG_CLKDIV, clkdiv)
+    await host.cfg(CFG_PINCTRL, pinctrl(out_base=0, set_base=1, in_base=0))
+    await host.cfg(CFG_PINCTRL2, 1 | 1 << 4)
+    await host.cfg(CFG_SHIFTCTRL, shiftctrl(out_right=0, in_right=0))
+    await host.cfg(CFG_EXECCTRL, prog.execctrl())
+    await host.restart()
+    await host.run()
+    return host, target, I2CController(host, prog, clkdiv)
+
+
+@cocotb.test()
+async def test_i2c_write_then_read(dut):
+    host, target, i2c = await setup_i2c(dut)
+    data = [0xDE, 0xAD, 0x00, 0xFF, 0x5A]
+    acks = await i2c.write_regs(0x50, 0x10, data)
+    assert target.stops == 1
+    assert acks == [0] * (2 + len(data)), f"acks {acks}"
+    assert target.mem[0x10:0x15] == data, f"target memory {target.mem[0x10:0x15]}"
+    acks, got = await i2c.read_regs(0x50, 0x10, len(data))
+    assert acks == [0, 0, 0], f"acks {acks}"
+    assert got == data, f"read {got}, want {data}"
+    assert target.starts == 3 and target.stops == 2, f"starts {target.starts} stops {target.stops}"
+
+
+@cocotb.test()
+async def test_i2c_nack_wrong_address(dut):
+    host, target, i2c = await setup_i2c(dut)
+    await i2c.start()
+    ack = await i2c.write(0x51 << 1)
+    await i2c.stop()
+    assert ack == 1, "a missing target must NACK"
+    assert target.rx_bytes == 0
+
+
+@cocotb.test()
+async def test_i2c_clock_stretching(dut):
+    host, target, i2c = await setup_i2c(dut, stretch_after_byte=2, stretch_clks=3000)
+    data = [0x11, 0x22, 0x33]
+    acks = await i2c.write_regs(0x50, 0x40, data)
+    assert acks == [0] * 5
+    assert target.mem[0x40:0x43] == data, f"target memory {target.mem[0x40:0x43]}"
+
+
+@cocotb.test()
+async def test_i2c_100khz_timing(dut):
+    host, target, i2c = await setup_i2c(dut, clkdiv=60)
+    await i2c.start()
+    rx = cocotb.start_soon(i2c.write(0x50 << 1))
+    lows = []
+    highs = []
+    while len(highs) < 6:
+        w = 0
+        while not (int(dut.uio_in.value) >> 1) & 1:
+            await ClockCycles(dut.clk, 1)
+            w += 1
+        lows.append(w)
+        w = 0
+        while (int(dut.uio_in.value) >> 1) & 1:
+            await ClockCycles(dut.clk, 1)
+            w += 1
+        highs.append(w)
+    assert await rx == 0
+    periods = [lo + hi for lo, hi in zip(lows[2:], highs[2:])]
+    for p in periods:
+        assert 540 <= p <= 660, f"SCL period {p} cycles, want about 600 (100 kHz at 60 MHz): {periods}"
+    for hi in highs[2:]:
+        assert hi * 16.67 >= 4000, f"SCL high {hi} cycles is under the 4.0 us minimum"
+    for lo in lows[2:]:
+        assert lo * 16.67 >= 4700, f"SCL low {lo} cycles is under the 4.7 us minimum"
+
+
+CFG_CRCPOLY, CFG_CRCSRC = 5, 6
+
+
+def crc_reference(data, width, poly, init, refin, refout, xorout):
+    """Plain bit-serial CRC, written independently of the hardware's left-aligned form."""
+    reg = init
+    top = 1 << (width - 1)
+    mask = (1 << width) - 1
+    for byte in data:
+        bits = [(byte >> i) & 1 for i in range(8)] if refin else [(byte >> (7 - i)) & 1 for i in range(8)]
+        for b in bits:
+            fb = ((reg & top) != 0) ^ b
+            reg = ((reg << 1) & mask) ^ (poly if fb else 0)
+    if refout:
+        reg = int(f"{reg:0{width}b}"[::-1], 2)
+    return reg ^ xorout
+
+
+async def hw_crc(dut, data, width, poly, init, refin):
+    host = await reset(dut)
+    prog = fw("crc_bytes.pe")
+    await host.load(prog)
+    await host.cfg(CFG_SHIFTCTRL, shiftctrl(out_right=1, in_right=1 if refin else 0))
+    await host.cfg(CFG_CRCPOLY, (poly << (16 - width)) & 0xFFFF)
+    await host.cfg(CFG_CRCSRC, 2)
+    await host.cfg(CFG_EXECCTRL, prog.execctrl())
+    await host.restart()
+    await host.run()
+    await host.push((init << (16 - width)) & 0xFFFF)
+    for b in data:
+        await host.push(b)
+    await host.push(0x100)
+    return (await host.pop()) >> (16 - width)
+
+
+def reflect(v, width):
+    return int(f"{v:0{width}b}"[::-1], 2)
+
+
+CHECK = b"123456789"
+
+
+@cocotb.test()
+async def test_crc16_ccitt(dut):
+    raw = await hw_crc(dut, CHECK, 16, 0x1021, 0xFFFF, refin=False)
+    assert crc_reference(CHECK, 16, 0x1021, 0xFFFF, False, False, 0) == 0x29B1
+    assert raw == 0x29B1, f"CRC-16/CCITT-FALSE = {raw:#06x}, want 0x29b1"
+
+
+@cocotb.test()
+async def test_crc15_can(dut):
+    raw = await hw_crc(dut, CHECK, 15, 0x4599, 0, refin=False)
+    assert crc_reference(CHECK, 15, 0x4599, 0, False, False, 0) == 0x059E
+    assert raw == 0x059E, f"CRC-15/CAN = {raw:#06x}, want 0x059e"
+
+
+@cocotb.test()
+async def test_crc5_usb(dut):
+    raw = await hw_crc(dut, CHECK, 5, 0x05, 0x1F, refin=True)
+    assert crc_reference(CHECK, 5, 0x05, 0x1F, True, True, 0x1F) == 0x19
+    got = reflect(raw, 5) ^ 0x1F
+    assert got == 0x19, f"CRC-5/USB = {got:#04x}, want 0x19"
+
+
+@cocotb.test()
+async def test_crc16_usb_random(dut):
+    random.seed(7)
+    data = bytes(random.randrange(256) for _ in range(10))
+    raw = await hw_crc(dut, data, 16, 0x8005, 0xFFFF, refin=True)
+    want = crc_reference(data, 16, 0x8005, 0xFFFF, True, True, 0xFFFF)
+    assert crc_reference(CHECK, 16, 0x8005, 0xFFFF, True, True, 0xFFFF) == 0xB4C8
+    got = reflect(raw, 16) ^ 0xFFFF
+    assert got == want, f"CRC-16/USB = {got:#06x}, want {want:#06x}"
+
+
+@cocotb.test()
+async def test_crc_on_out_path_multibit(dut):
+    host = await reset(dut)
+    prog = assemble("""
+        pull block
+        mov crc, osr
+    .wrap_target
+        pull block
+        out null, 5
+        out null, 11
+        mov isr, crc
+        push block
+    .wrap
+    """)
+    await host.load(prog)
+    await host.cfg(CFG_SHIFTCTRL, shiftctrl(out_right=0))
+    await host.cfg(CFG_CRCPOLY, 0x1021)
+    await host.cfg(CFG_CRCSRC, 1)
+    await host.cfg(CFG_EXECCTRL, prog.execctrl())
+    await host.restart()
+    await host.run()
+    await host.push(0xFFFF)
+    crc = 0xFFFF
+    for w in (0x1234, 0xBEEF, 0x0001):
+        await host.push(w)
+        crc = crc_reference(bytes([w >> 8, w & 0xFF]), 16, 0x1021, crc, False, False, 0)
+        got = await host.pop()
+        assert got == crc, f"after {w:#06x}: crc {got:#06x}, want {crc:#06x}"

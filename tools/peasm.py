@@ -1,4 +1,4 @@
-"""Assembler for the protocol emulator core (v2 ISA). See docs/isa.md."""
+"""Assembler for the protocol emulator core (v3 ISA). See docs/isa.md."""
 
 import re
 import sys
@@ -7,8 +7,8 @@ OPS = {"jmp": 0, "wait": 1, "in": 2, "out": 3, "push": 4, "pull": 4, "mov": 5, "
 JMP_COND = {"": 0, "!x": 1, "x--": 2, "!y": 3, "y--": 4, "pin": 5, "!osre": 6, "x!=y": 7}
 IN_SRC = {"pins": 0, "x": 1, "y": 2, "null": 3, "isr": 6, "osr": 7}
 OUT_DST = {"pins": 0, "x": 1, "y": 2, "null": 3, "pindirs": 4, "pc": 5}
-MOV_DST = {"pins": 0, "x": 1, "y": 2, "isr": 3, "osr": 4, "pindirs": 5, "pc": 6}
-MOV_SRC = {"pins": 0, "x": 1, "y": 2, "isr": 3, "osr": 4, "null": 5}
+MOV_DST = {"pins": 0, "x": 1, "y": 2, "isr": 3, "osr": 4, "pindirs": 5, "pc": 6, "crc": 7}
+MOV_SRC = {"pins": 0, "x": 1, "y": 2, "isr": 3, "osr": 4, "null": 5, "crc": 6}
 SET_DST = {"pins": 0, "x": 1, "y": 2, "pindirs": 4}
 IMEM_SIZE = 256
 

@@ -4,6 +4,7 @@ A programmable protocol emulator. Instead of fixed UART/SPI/I2C blocks, the chip
 
 - **Lane core:** runs programs of up to 256 16-bit instructions straight from an IHP SRAM macro. Instructions: `jmp`, `wait`, `in`, `out`, `push`/`pull`, `mov`, `set`, `nop`, with per-instruction delay and side-set, a clock divider, a shift-in and a shift-out register with autopush/autopull, and 4-deep TX/RX FIFOs.
 - **Host port:** an SPI target on `ui[0..2]`/`uo[7]` lets a host (the RP2350 on the demo board) load programs, write config registers, start/stop the core, and exchange data through the FIFOs.
+- **CRC unit:** a 16-bit CRC register with a programmable polynomial that updates as bits shift through `in` or `out`, so firmware can generate or check CAN, USB and other CRCs at wire speed.
 - **Program SRAM:** an IHP 256x16 SRAM macro. Several programs can be loaded at once and started by address (`33 addr`), so the chip can switch protocols without reloading.
 
 The full ISA, config registers and host commands are in [isa.md](isa.md). Programs are written in assembly and built with `tools/peasm.py`.
@@ -16,6 +17,15 @@ The full ISA, config registers and host commands are in [isa.md](isa.md). Progra
 
 Example: `firmware/uart_tx.pe` with CLKDIV = 65 at 60 MHz sends 115200-baud UART on GPIO0. Every byte pushed comes out as an 8N1 frame on `uio[0]` (mirrored on `uo[0]`).
 
+Included firmware:
+
+| File | Protocol | Notes |
+|---|---|---|
+| `uart_tx.pe` | UART TX, 8N1 | 8 ticks per bit |
+| `spi_mode0.pe` | SPI controller, mode 0 | 3 instructions, autopull/autopush |
+| `i2c_controller.pe` | I2C controller | Open-drain on GPIO0/1, clock stretching, start/stop/write/read commands through a jump table |
+| `crc_bytes.pe` | CRC over a byte stream | Uses the CRC unit; any polynomial up to 16 bits |
+
 ## External hardware
 
-A host to drive the SPI port (the demo board's RP2350). Whatever the protocol needs on the GPIO side: for example a USB-UART adapter for UART, or an SPI device for the SPI controller firmware.
+A host to drive the SPI port (the demo board's RP2350). Whatever the protocol needs on the GPIO side: for example a USB-UART adapter for UART, an SPI device for the SPI controller, or an I2C device plus pull-up resistors (for example 4.7 kOhm to 3.3 V) on GPIO0/GPIO1 for I2C.

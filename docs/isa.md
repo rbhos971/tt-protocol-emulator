@@ -1,4 +1,4 @@
-# Protocol emulator core: v2 ISA and host interface
+# Protocol emulator core: v3 ISA and host interface
 
 ## Overview
 
@@ -42,7 +42,7 @@ With `.side_set 0` that gives `jmp` a delay of 0-3, with `.side_set 1` one side 
 | 2 | `in src, bits` | `[7:5]` src, `[4:0]` bits | Shift bits from pins (at `in_base`), x, y, null, isr, osr into ISR. Autopush at `push_th`. |
 | 3 | `out dst, bits` | `[7:5]` dst, `[4:0]` bits | Shift bits out of OSR to pins (`out_base`, `out_count`), x, y, null, pindirs, pc. Autopull at `pull_th`. |
 | 4 | `push`/`pull [block|noblock]` | `[7]` pull, `[6]` block | Push ISR to RX FIFO and clear it, or pull TX FIFO into OSR. Non-blocking pull of an empty FIFO copies X. |
-| 5 | `mov dst, [op]src` | `[7:5]` dst, `[4:3]` op, `[2:0]` src | Copy with optional invert (`!`) or bit-reverse (`::`). dst: pins, x, y, isr, osr, pindirs, pc. src: pins, x, y, isr, osr, null. |
+| 5 | `mov dst, [op]src` | `[7:5]` dst, `[4:3]` op, `[2:0]` src | Copy with optional invert (`!`) or bit-reverse (`::`). dst: pins, x, y, isr, osr, pindirs, pc, crc. src: pins, x, y, isr, osr, null, crc. |
 | 6 | `set dst, imm` | `[7:5]` dst, `[4:0]` imm | Write a 5-bit value to pins (`set_base`, `set_count`), x, y, pindirs. |
 | 7 | `nop` | | Nothing (useful with side-set and delay). |
 
@@ -57,8 +57,18 @@ With `.side_set 0` that gives `jmp` a delay of 0-3, with `.side_set 1` one side 
 | 2 | EXECCTRL | `[7:0]` wrap_top, `[15:8]` wrap_bottom (reset: wrap_top = 255, wrap_bottom = 0) |
 | 3 | SHIFTCTRL | `[0]` out shift right, `[1]` in shift right, `[2]` autopull, `[3]` autopush, `[8:4]` pull_th, `[13:9]` push_th (0 = 16) |
 | 4 | PINCTRL2 | `[3:0]` out_count, `[7:4]` set_count, `[10:8]` jmp_pin |
+| 5 | CRCPOLY | CRC polynomial, left-aligned (see below) |
+| 6 | CRCSRC | `[1:0]` which bits feed the CRC: 0 none, 1 bits shifted by `out`, 2 bits shifted by `in` |
 
 Pin groups wrap around modulo 8.
+
+## CRC unit
+
+The lane has a 16-bit CRC register that updates as bits pass through the shift registers, so protocols can check or append a CRC with no help from the host. Every bit that `out` (CRCSRC = 1) or `in` (CRCSRC = 2) shifts updates it, in wire order: for a left shift the most significant of the shifted bits goes first, for a right shift the least significant. Up to 16 bits are handled per instruction.
+
+Each bit `b` does `fb = crc[15] ^ b; crc = (crc << 1) ^ (fb ? CRCPOLY : 0)`. A CRC of width `w` is kept left-aligned: write `poly << (16 - w)` to CRCPOLY and `init << (16 - w)` to the CRC register, and read the result from its top `w` bits. Set the CRC with `mov crc, src`, read it with `mov dst, crc`. Reflected output and a final XOR (as in USB) are one `mov` with `::` or `~`.
+
+Tested against the standard check values: CRC-16/CCITT-FALSE, CRC-15/CAN, CRC-5/USB and CRC-16/USB.
 
 ## Host SPI commands
 

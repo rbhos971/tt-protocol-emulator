@@ -29,6 +29,8 @@ module pe_core (
   reg [15:0] execctrl;
   reg [15:0] shiftctrl;
   reg [15:0] pinctrl2;
+  reg [15:0] crcpoly;
+  reg [1:0] crcsrc;
 
   wire [2:0] out_base = pinctrl[2:0];
   wire [2:0] set_base = pinctrl[5:3];
@@ -56,6 +58,7 @@ module pe_core (
   reg [15:0] osr;
   reg [4:0] isr_cnt;
   reg [4:0] osr_cnt;
+  reg [15:0] crc;
   reg [15:0] divcnt;
 
   wire tick = (clkdiv <= 16'd1) || (divcnt >= clkdiv - 16'd1);
@@ -122,6 +125,22 @@ module pe_core (
     end
   endfunction
 
+  function [15:0] crc_step;
+    input [15:0] c;
+    input [15:0] poly;
+    input [15:0] stream;
+    input [4:0] n;
+    integer k;
+    reg [15:0] t;
+    begin
+      t = c;
+      for (k = 0; k < 16; k = k + 1) begin
+        if (k < n) t = {t[14:0], 1'b0} ^ ((t[15] ^ stream[15 - k]) ? poly : 16'd0);
+      end
+      crc_step = t;
+    end
+  endfunction
+
   function [15:0] nmask;
     input [4:0] n;
     begin
@@ -155,6 +174,9 @@ module pe_core (
   reg [15:0] osr_n;
   reg [4:0] isc_n;
   reg [4:0] osc_n;
+  reg [15:0] crc_n;
+  reg crc_feed;
+  reg crc_right;
   reg [7:0] po_n;
   reg [7:0] oe_n;
   reg stall;
@@ -175,6 +197,9 @@ module pe_core (
     osr_n = osr;
     isc_n = isr_cnt;
     osc_n = osr_cnt;
+    crc_n = crc;
+    crc_feed = 1'b0;
+    crc_right = 1'b0;
     po_n = pins_out;
     oe_n = pins_oe;
     txf_pop = 1'b0;
@@ -220,6 +245,8 @@ module pe_core (
               default: src = 16'd0;
             endcase
             data = src & nmask(nbits);
+            crc_feed = (crcsrc == 2'd2);
+            crc_right = in_right;
             if (in_right) isr_n = (isr >> nbits) | (data << (5'd16 - nbits));
             else isr_n = (isr << nbits) | data;
             cnt_sum = {1'b0, isr_cnt} + {1'b0, nbits};
@@ -244,6 +271,8 @@ module pe_core (
             end else begin
               src = refill ? txf_rdata : osr;
               txf_pop = refill;
+              crc_feed = (crcsrc == 2'd1);
+              crc_right = out_right;
               if (out_right) begin
                 data = src & nmask(nbits);
                 osr_n = src >> nbits;
@@ -292,6 +321,7 @@ module pe_core (
               3'd2: src = y;
               3'd3: src = isr;
               3'd4: src = osr;
+              3'd6: src = crc;
               default: src = 16'd0;
             endcase
             case (arg[4:3])
@@ -307,6 +337,7 @@ module pe_core (
               3'd4: begin osr_n = data; osc_n = 5'd0; end
               3'd5: oe_n = wpins(pins_oe, out_base, out_cnt, data);
               3'd6: begin jump = 1'b1; jtarget = data[7:0]; end
+              3'd7: crc_n = data;
               default: ;
             endcase
           end
@@ -332,7 +363,9 @@ module pe_core (
           txf_pop = 1'b0;
           rxf_push = 1'b0;
           po_n = pins_out;
+          crc_n = crc;
         end else begin
+          if (crc_feed) crc_n = crc_step(crc, crcpoly, crc_right ? bitrev(data) : (data << (5'd16 - nbits)), nbits);
           pc_n = jump ? jtarget : next_pc;
           dly_n = delay;
         end
@@ -350,6 +383,8 @@ module pe_core (
       execctrl <= 16'h00FF;
       shiftctrl <= 16'h0003;
       pinctrl2 <= 16'd0;
+      crcpoly <= 16'd0;
+      crcsrc <= 2'd0;
     end else if (cfg_we) begin
       case (cfg_addr)
         3'd0: clkdiv <= cfg_wdata;
@@ -357,6 +392,8 @@ module pe_core (
         3'd2: execctrl <= cfg_wdata;
         3'd3: shiftctrl <= cfg_wdata;
         3'd4: pinctrl2 <= cfg_wdata;
+        3'd5: crcpoly <= cfg_wdata;
+        3'd6: crcsrc <= cfg_wdata[1:0];
         default: ;
       endcase
     end
@@ -373,6 +410,7 @@ module pe_core (
       osr <= 16'd0;
       isr_cnt <= 5'd0;
       osr_cnt <= 5'd16;
+      crc <= 16'd0;
       divcnt <= 16'd0;
       pins_out <= 8'd0;
       pins_oe <= 8'd0;
@@ -387,6 +425,7 @@ module pe_core (
       osr <= osr_n;
       isr_cnt <= isc_n;
       osr_cnt <= osc_n;
+      crc <= crc_n;
       pins_out <= po_n;
       pins_oe <= oe_n;
     end

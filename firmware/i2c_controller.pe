@@ -1,0 +1,63 @@
+; I2C controller, open-drain. SDA = GPIO0, SCL = GPIO1, external pull-ups.
+; Pins stay at 0; a line is pulled low by setting its direction to output.
+; SDA uses the out group (out_base 0, out_count 1, in_base 0), SCL the set group (set_base 1, set_count 1).
+; Shift left, no autopull/autopush. About 10 ticks per bit: clkdiv = clk / (100 kHz * 10).
+;
+; Host pushes (handler << 8) | data, with handler = start, stop, write or read:
+;   write: data = byte to send, pushes the ACK bit back (0 = ACK)
+;   read:  data bit 7 = 1 to answer NACK (last byte), pushes the byte read
+.wrap_target
+idle:
+    pull block
+    out pc, 8
+.wrap
+
+start:
+    mov pindirs, null
+    set pindirs, 0 [3]
+    mov pindirs, ~null [3]
+    set pindirs, 1 [3]
+    jmp idle
+
+stop:
+    mov pindirs, ~null [3]
+    set pindirs, 0 [1]
+    wait 1 pin 1 [2]
+    mov pindirs, null [3]
+    jmp idle
+
+write:
+    mov osr, ~osr
+    set x, 7
+wbit:
+    out pindirs, 1 [3]
+    set pindirs, 0 [1]
+    wait 1 pin 1 [1]
+    set pindirs, 1
+    jmp x-- wbit
+    mov pindirs, null [3]
+    set pindirs, 0 [1]
+    wait 1 pin 1 [1]
+    in pins, 1
+    set pindirs, 1
+    push block
+    jmp idle
+
+read:
+    out y, 1
+    mov pindirs, null
+    set x, 7
+rbit:
+    nop [3]
+    set pindirs, 0 [1]
+    wait 1 pin 1 [1]
+    in pins, 1
+    set pindirs, 1
+    jmp x-- rbit
+    mov pindirs, ~y [3]
+    set pindirs, 0 [1]
+    wait 1 pin 1 [1]
+    set pindirs, 1 [1]
+    mov pindirs, null
+    push block
+    jmp idle
