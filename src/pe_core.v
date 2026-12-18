@@ -72,6 +72,7 @@ module pe_core (
   reg crc_pend;
   reg [15:0] crc_pstream;
   reg [4:0] crc_pn;
+  reg crc_plast;
   reg tx_lvl;
   reg tx_last;
   reg [2:0] tx_run;
@@ -83,8 +84,11 @@ module pe_core (
 
   assign stuff_err_o = stuff_err;
 
-  wire tick = (clkdiv <= 16'd1) || (divcnt >= clkdiv - 16'd1);
+  wire isr_full_now = (isr_cnt >= push_th);
+  wire [4:0] push_room = push_th - isr_cnt;
+  wire tick = (divcnt == 16'd0);
   wire active = run && primed && tick;
+  wire [15:0] div_reload = (clkdiv <= 16'd1) ? 16'd0 : clkdiv - 16'd1;
 
   wire [15:0] txf_rdata;
   reg txf_pop;
@@ -152,12 +156,15 @@ module pe_core (
     input [15:0] poly;
     input [15:0] stream;
     input [4:0] n;
+    input last;
     integer k;
     reg [15:0] t;
+    reg en;
     begin
       t = c;
       for (k = 0; k < 16; k = k + 1) begin
-        if (k < n) t = {t[14:0], 1'b0} ^ ((t[15] ^ stream[15 - k]) ? poly : 16'd0);
+        en = last ? ({1'b0, k[4:0]} >= 6'd16 - {1'b0, n}) : (k[4:0] < n);
+        if (en) t = {t[14:0], 1'b0} ^ ((t[15] ^ stream[15 - k]) ? poly : 16'd0);
       end
       crc_step = t;
     end
@@ -199,7 +206,9 @@ module pe_core (
   reg [15:0] crc_n;
   reg crc_pend_n;
   reg [15:0] crc_pstream_n;
-  wire [15:0] crc_fwd = crc_pend ? crc_step(crc, crcpoly, crc_pstream, crc_pn) : crc;
+  wire [15:0] crc_fwd = crc_pend ? crc_step(crc, crcpoly, crc_pstream, crc_pn, crc_plast) : crc;
+  reg crc_plast_n;
+  reg [15:0] crc_src;
   reg crc_feed;
   reg crc_right;
   reg tx_lvl_n;
@@ -235,6 +244,8 @@ module pe_core (
     crc_n = crc_fwd;
     crc_pend_n = 1'b0;
     crc_pstream_n = 16'd0;
+    crc_plast_n = 1'b0;
+    crc_src = 16'd0;
     crc_feed = 1'b0;
     crc_right = 1'b0;
     tx_lvl_n = tx_lvl;
@@ -304,6 +315,8 @@ module pe_core (
             end
             crc_feed = (crcsrc == 2'd2);
             crc_right = in_right;
+            crc_src = coded ? {15'd0, raw} : src;
+            crc_plast_n = ~in_right;
             if (in_right) isr_n = (isr >> nbits) | (data << (5'd16 - nbits));
             else isr_n = (isr << nbits) | data;
             cnt_sum = {1'b0, isr_cnt} + {1'b0, nbits};
@@ -313,7 +326,7 @@ module pe_core (
               isr_n = isr;
               isc_n = isr_cnt;
               crc_feed = 1'b0;
-            end else if (autopush && isc_n >= push_th) begin
+            end else if (autopush && (isr_full_now || nbits >= push_room)) begin
               if (rxf_full) begin
                 stall = 1'b1;
                 isr_n = isr;
@@ -338,6 +351,7 @@ module pe_core (
               txf_pop = refill;
               crc_feed = (crcsrc == 2'd1);
               crc_right = out_right;
+              crc_src = src;
               if (out_right) begin
                 data = src & nmask(nbits);
                 osr_n = src >> nbits;
@@ -459,7 +473,7 @@ module pe_core (
         end else begin
           if (crc_feed) begin
             crc_pend_n = 1'b1;
-            crc_pstream_n = crc_right ? bitrev(data) : (data << (5'd16 - nbits));
+            crc_pstream_n = crc_right ? bitrev(crc_src) : crc_src;
           end
           pc_n = jump ? jtarget : next_pc;
           dly_n = delay;
@@ -511,6 +525,7 @@ module pe_core (
       crc_pend <= 1'b0;
       crc_pstream <= 16'd0;
       crc_pn <= 5'd0;
+      crc_plast <= 1'b0;
       tx_lvl <= 1'b1;
       tx_last <= 1'b0;
       tx_run <= 3'd0;
@@ -523,7 +538,7 @@ module pe_core (
       pins_oe <= 8'd0;
     end else begin
       primed <= run;
-      if (run && primed) divcnt <= tick ? 16'd0 : divcnt + 16'd1;
+      if (run && primed) divcnt <= tick ? div_reload : divcnt - 16'd1;
       pc <= pc_n;
       dly <= dly_n;
       x <= x_n;
@@ -536,6 +551,7 @@ module pe_core (
       crc_pend <= crc_pend_n;
       crc_pstream <= crc_pstream_n;
       crc_pn <= nbits;
+      crc_plast <= crc_plast_n;
       tx_lvl <= tx_lvl_n;
       tx_last <= tx_last_n;
       tx_run <= tx_run_n;
