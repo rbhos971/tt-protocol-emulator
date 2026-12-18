@@ -28,7 +28,8 @@ Included firmware:
 | `crc_bytes.pe` | CRC over a byte stream | Uses the CRC unit; any polynomial up to 16 bits |
 | `usb_ls_tx.pe` | Low-speed USB packet transmitter | SYNC, PID, data, on-chip CRC16, NRZI, bit stuffing, differential D-/D+, EOP; every bit exactly 40 clocks at 60 MHz |
 | `usb_ls_rx.pe` | Low-speed USB packet receiver | NRZI decode, destuffing, SE0/EOP detection, CRC16 residue check |
+| `usb_ls_tx_48mhz.pe`, `usb_ls_rx_48mhz.pe` | Low-speed USB at a 48 MHz clock | 32 clocks per bit; 48 MHz is inside the guaranteed (slow-corner) 50 MHz |
 
 ## External hardware
 
-A host to drive the SPI port (the demo board's RP2350). Whatever the protocol needs on the GPIO side: for example a USB-UART adapter for UART, an SPI device for the SPI controller, or an I2C device plus pull-up resistors (for example 4.7 kOhm to 3.3 V) on GPIO0/GPIO1 for I2C. For low-speed USB: D- on GPIO0 and D+ on GPIO1 through a USB level-shifting transceiver or series resistors, with the 1.5 kOhm pull-up on D- (device side), and a crystal-accurate 60 MHz clock.
+A host to drive the SPI port (the demo board's RP2350). Whatever the protocol needs on the GPIO side: for example a USB-UART adapter for UART, an SPI device for the SPI controller, or an I2C device plus pull-up resistors (for example 4.7 kOhm to 3.3 V) on GPIO0/GPIO1 for I2C. For low-speed USB: D- on GPIO0 and D+ on GPIO1 through a USB level-shifting transceiver or series resistors, with the 1.5 kOhm pull-up on D- (device side), and a crystal-accurate 60 MHz or 48 MHz clock.

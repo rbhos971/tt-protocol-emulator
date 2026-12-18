@@ -69,7 +69,7 @@ Pin groups wrap around modulo 8.
 
 The lane has a 16-bit CRC register that updates as bits pass through the shift registers, so protocols can check or append a CRC with no help from the host. Every bit that `out` (CRCSRC = 1) or `in` (CRCSRC = 2) shifts updates it, in wire order: for a left shift the most significant of the shifted bits goes first, for a right shift the least significant. Up to 16 bits are handled per instruction.
 
-Each bit `b` does `fb = crc[15] ^ b; crc = (crc << 1) ^ (fb ? CRCPOLY : 0)`. A CRC of width `w` is kept left-aligned: write `poly << (16 - w)` to CRCPOLY and `init << (16 - w)` to the CRC register, and read the result from its top `w` bits. Set the CRC with `mov crc, src`, read it with `mov dst, crc`. Reflected output and a final XOR (as in USB) are one `mov` with `::` or `~`.
+Each bit `b` does `fb = crc[15] ^ b; crc = (crc << 1) ^ (fb ? CRCPOLY : 0)`. A CRC of width `w` is kept left-aligned: write `poly << (16 - w)` to CRCPOLY and `init << (16 - w)` to the CRC register, and read the result from its top `w` bits. Set the CRC with `mov crc, src`, read it with `mov dst, crc`. The CRC update runs one clock after the shift that feeds it (so the long CRC logic never shares a clock cycle with the SRAM read); a `mov dst, crc` in the very next cycle waits one extra cycle for it. Reflected output and a final XOR (as in USB) are one `mov` with `::` or `~`.
 
 Tested against the standard check values: CRC-16/CCITT-FALSE, CRC-15/CAN, CRC-5/USB and CRC-16/USB.
 

@@ -395,10 +395,11 @@ module pe_core (
               3'd2: src = y;
               3'd3: src = isr;
               3'd4: src = osr;
-              3'd6: src = crc_fwd;
+              3'd6: src = crc;
               3'd7: src = {15'd0, stuff_err};
               default: src = 16'd0;
             endcase
+            if (arg[2:0] == 3'd6 && crc_pend) stall = 1'b1;
             case (arg[4:3])
               2'd1: data = ~src;
               2'd2: data = bitrev(src);

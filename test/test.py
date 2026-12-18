@@ -1165,35 +1165,37 @@ def crc_register_after(bits, poly=0x8005, init=0xFFFF):
     return reg
 
 
-async def capture_usb(dut, nbits):
+async def capture_usb(dut, nbits, bit=None):
     """Wait for the lane to drive J, then record D-/D+ every clock from the first K for nbits + 4 bits."""
     while not (pin(dut, 0) == 1 and (int(dut.uio_oe.value) & 3) == 3):
         await ClockCycles(dut.clk, 1)
     while pin(dut, 0) == 1:
         await ClockCycles(dut.clk, 1)
+    bit = bit or USB_BIT
     trace = []
-    for _ in range((nbits + 4) * USB_BIT):
+    for _ in range((nbits + 4) * bit):
         trace.append((pin(dut, 0), pin(dut, 1), int(dut.uio_oe.value) & 3))
         await ClockCycles(dut.clk, 1)
     return trace
 
 
-def check_usb_trace(trace, want_line):
+def check_usb_trace(trace, want_line, bit=None):
+    USB_BIT_ = bit or USB_BIT
     n = len(want_line)
-    mid = [trace[USB_BIT // 2 + k * USB_BIT] for k in range(n + 3)]
+    mid = [trace[USB_BIT_ // 2 + k * USB_BIT_] for k in range(n + 3)]
     got = [m for m, _, _ in mid[:n]]
     assert got == want_line, f"D- first diff at bit {next(i for i in range(n) if got[i] != want_line[i])}\n got  {''.join(map(str, got))}\n want {''.join(map(str, want_line))}"
     assert all(p == 1 - m for m, p, _ in mid[:n]), "D+ must be the complement of D- during the packet"
     assert mid[n][:2] == (0, 0) and mid[n + 1][:2] == (0, 0), f"EOP: expected two SE0 bits, got {mid[n]}, {mid[n + 1]}"
     assert mid[n + 2][:2] == (1, 0), f"EOP: expected J after SE0, got {mid[n + 2]}"
-    assert trace[(n + 3) * USB_BIT + USB_BIT // 2][2] == 0, "bus must be released after EOP"
-    for t in range(1, (n + 3) * USB_BIT):
+    assert trace[(n + 3) * USB_BIT_ + USB_BIT_ // 2][2] == 0, "bus must be released after EOP"
+    for t in range(1, (n + 3) * USB_BIT_):
         if trace[t][:2] != trace[t - 1][:2]:
-            assert t % USB_BIT == 0, f"line changed {t % USB_BIT} clocks off the 40-clock bit grid (t = {t})"
+            assert t % USB_BIT_ == 0, f"line changed {t % USB_BIT_} clocks off the {USB_BIT_}-clock bit grid (t = {t})"
 
 
-async def usb_tx_setup(host, lane=0):
-    prog = fw("usb_ls_tx.pe")
+async def usb_tx_setup(host, lane=0, name="usb_ls_tx.pe"):
+    prog = fw(name)
     await host.load(prog, lane=lane)
     await host.cfg(CFG_CLKDIV, 1, lane=lane)
     await host.cfg(CFG_PINCTRL, pinctrl(out_base=0, set_base=0), lane=lane)
@@ -1248,8 +1250,8 @@ async def test_usb_ls_tx_odd_zlp_handshake(dut):
         check_usb_trace(await cap, want)
 
 
-async def usb_rx_setup(host, lane=0):
-    prog = fw("usb_ls_rx.pe")
+async def usb_rx_setup(host, lane=0, name="usb_ls_rx.pe"):
+    prog = fw(name)
     await host.load(prog, lane=lane)
     await host.cfg(CFG_CLKDIV, 1, lane=lane)
     await host.cfg(CFG_PINCTRL, pinctrl(in_base=0), lane=lane)
@@ -1264,15 +1266,16 @@ async def usb_rx_setup(host, lane=0):
     return prog
 
 
-async def usb_drive_packet(dut, pid, data=None, phase=0):
+async def usb_drive_packet(dut, pid, data=None, phase=0, bit=None):
+    bit = bit or USB_BIT
     line = usb_line(pid, data)
     await ClockCycles(dut.clk, phase)
     for lvl in line:
         set_in(dut, 3, lvl | (1 - lvl) << 1)
-        await ClockCycles(dut.clk, USB_BIT)
+        await ClockCycles(dut.clk, bit)
     for pair in ((0, 0), (0, 0), (1, 0)):
         set_in(dut, 3, pair[0] | pair[1] << 1)
-        await ClockCycles(dut.clk, USB_BIT)
+        await ClockCycles(dut.clk, bit)
 
 
 async def usb_receive(host, lane=0):
@@ -1352,3 +1355,78 @@ async def test_usb_ls_loopback_two_lanes(dut):
         assert got == usb_packet_bytes(pid, data), f"lane 1 received {[hex(b) for b in got]}"
         if data is not None:
             assert crc == 0x800D, f"lane 1 CRC check {crc:#06x}"
+
+
+
+USB_BIT_48 = 32
+
+
+@cocotb.test()
+async def test_usb_ls_48mhz_tx(dut):
+    """The 48 MHz firmware: 32 clocks per bit, still cycle-exact."""
+    host = Host(dut, half=4)
+    await reset(dut)
+    prog = await usb_tx_setup(host, name="usb_ls_tx_48mhz.pe")
+    for pid, data in ((PID_DATA0, [0xFF, 0xFF, 0x01, 0x80, 0x3F, 0xC0, 0x7E]), (PID_DATA1, []), (PID_ACK, None)):
+        want = usb_line(pid, data)
+        cap = cocotb.start_soon(capture_usb(dut, len(want), bit=USB_BIT_48))
+        await usb_send(host, prog, pid, data)
+        check_usb_trace(await cap, want, bit=USB_BIT_48)
+
+
+@cocotb.test()
+async def test_usb_ls_48mhz_rx_and_loopback(dut):
+    host = Host(dut, half=4)
+    await reset(dut)
+    set_in(dut, 3, 1)
+    await usb_rx_setup(host, lane=1, name="usb_ls_rx_48mhz.pe")
+    data = [0x00, 0xFF, 0xFF, 0x7F, 0x55]
+    rx = cocotb.start_soon(usb_receive(host, lane=1))
+    await usb_drive_packet(dut, PID_DATA0, data, bit=USB_BIT_48)
+    got, crc = await rx
+    assert got == usb_packet_bytes(PID_DATA0, data) and crc == 0x800D, f"driven packet: {[hex(b) for b in got]} crc {crc:#06x}"
+    await ClockCycles(dut.clk, 3 * USB_BIT_48)
+    cocotb.start_soon(usb_bus(dut))
+    tx = await usb_tx_setup(host, lane=0, name="usb_ls_tx_48mhz.pe")
+    for pid, data in ((PID_DATA1, [0x12, 0x34, 0xFF, 0xFF]), (PID_NAK, None)):
+        rx = cocotb.start_soon(usb_receive(host, lane=1))
+        await usb_send(host, tx, pid, data, lane=0)
+        got, crc = await rx
+        assert got == usb_packet_bytes(pid, data), f"loopback: {[hex(b) for b in got]}"
+        if data is not None:
+            assert crc == 0x800D
+
+
+@cocotb.test()
+async def test_crc_read_interlock(dut):
+    """mov x, crc right after a CRC-feeding shift waits one cycle and then reads the updated CRC."""
+    host = await reset(dut)
+    prog = assemble("""
+        pull block
+        mov crc, osr
+    .wrap_target
+        pull block
+        out null, 8
+        mov isr, crc
+        push block
+        out null, 8
+        mov x, crc
+        mov isr, x
+        push block
+    .wrap
+    """)
+    await host.load(prog)
+    await host.cfg(CFG_SHIFTCTRL, shiftctrl(out_right=0))
+    await host.cfg(CFG_CRCPOLY, 0x1021)
+    await host.cfg(CFG_CRCSRC, 1)
+    await host.cfg(CFG_EXECCTRL, prog.execctrl())
+    await host.restart()
+    await host.run()
+    await host.push(0xFFFF)
+    crc = 0xFFFF
+    for w in (0xA55A, 0x0102):
+        await host.push(w)
+        for b in (w >> 8, w & 0xFF):
+            crc = crc_reference(bytes([b]), 16, 0x1021, crc, False, False, 0)
+            got = await host.pop()
+            assert got == crc, f"crc {got:#06x}, want {crc:#06x}"
