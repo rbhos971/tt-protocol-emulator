@@ -1,0 +1,14 @@
+; Manchester receiver. The line coder's decoder recovers the clock from the mid-bit transitions
+; (LINECTRL = MAN | (hold << 10), hold about 0.8 bit in clocks: 5 for 10BASE-T at 60 MHz) and
+; `in pins, 1` waits for each decoded bit. When the line stops toggling for about 1.5 bits the
+; decoder flags end of frame: the firmware pushes 0xFFFF and waits for the next frame.
+; SHIFTCTRL: shift in right (LSB first), autopush at 8: every byte is pushed as byte << 8.
+.wrap_target
+    set coder, 2
+bit:
+    in pins, 1
+    mov x, status
+    jmp !x bit
+    mov isr, ~null
+    push block
+.wrap

@@ -1,0 +1,18 @@
+; Manchester transmitter (IEEE 802.3 convention: 1 = low then high, 0 = high then low).
+; One bit per `out pins, 1`: the line coder flips the pin itself half a bit later.
+; 10BASE-T at 60 MHz: clkdiv 1, 6 ticks per bit, LINECTRL = MAN | (3 << 5) [| DIFF].
+; SHIFTCTRL: shift out right (Ethernet sends LSB first), autopull at 8. Pins: out_base = set_base; for
+; differential output set out_count = set_count = 2 (TD+ on out_base, TD- next).
+; Per frame the host restarts the lane, pushes the bytes (preamble, SFD, data, FCS) and runs it.
+; The line idles low; after the last bit it is held high for 2.5 bit times (like TP_IDL), then released.
+    set pins, 0
+    set pindirs, 3
+    set coder, 0
+bit:
+    out pins, 1 [4]
+    jmp !osre bit
+    set pins, 1 [14]
+    set pins, 0
+    set pindirs, 0
+park:
+    jmp park

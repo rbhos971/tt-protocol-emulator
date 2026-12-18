@@ -1430,3 +1430,152 @@ async def test_crc_read_interlock(dut):
             crc = crc_reference(bytes([b]), 16, 0x1021, crc, False, False, 0)
             got = await host.pop()
             assert got == crc, f"crc {got:#06x}, want {crc:#06x}"
+
+
+# ---------------------------------------------------------------- Manchester / 10BASE-T line layer
+
+from cocotb.triggers import Timer  # noqa: E402
+
+LC_MAN = 1 << 4
+
+
+def lc_manchester(half=0, hold=0, diff=False):
+    return LC_MAN | (half & 31) << 5 | (hold & 31) << 10 | (LC_DIFF if diff else 0)
+
+
+def manchester_halves(data):
+    """IEEE 802.3: each bit b is sent as (not b, b); bytes LSB first."""
+    out = []
+    for b in byte_bits(data, True):
+        out += [1 - b, b]
+    return out
+
+
+ETH_PREAMBLE = [0x55] * 7 + [0xD5]
+SHORT_PREAMBLE = [0x55, 0x55, 0xD5]
+
+
+async def man_tx_setup(host, lane=0, half=3, diff=False):
+    prog = fw("manchester_tx.pe")
+    await host.load(prog, lane=lane)
+    await host.cfg(CFG_CLKDIV, 1, lane=lane)
+    await host.cfg(CFG_PINCTRL, pinctrl(out_base=0, set_base=0), lane=lane)
+    await host.cfg(CFG_PINCTRL2, (2 if diff else 1) | (2 if diff else 1) << 4, lane=lane)
+    await host.cfg(CFG_SHIFTCTRL, shiftctrl(out_right=1, autopull=1, pull_th=8), lane=lane)
+    await host.cfg(CFG_LINECTRL, lc_manchester(half=half, diff=diff), lane=lane)
+    await host.cfg(CFG_EXECCTRL, prog.execctrl(), lane=lane)
+    return prog
+
+
+async def man_send(host, frame, lane=0):
+    await host.halt(lane)
+    await host.restart(lane)
+    for b in frame[:8]:
+        await host.push(b, lane=lane)
+    await host.run(lane)
+    for b in frame[8:]:
+        await host.push(b, lane=lane)
+
+
+@cocotb.test()
+async def test_manchester_tx_10base_t(dut):
+    """6 clocks per bit, mid-bit flip after 3, exact IEEE 802.3 waveform."""
+    host = Host(dut, half=4)
+    await reset(dut)
+    await man_tx_setup(host, diff=True)
+    frame = SHORT_PREAMBLE + [0xFF, 0x00, 0xA5, 0x3C, 0x81]
+    want = manchester_halves(frame)
+
+    async def capture():
+        while not (int(dut.uio_oe.value) & 1):
+            await ClockCycles(dut.clk, 1)
+        while pin(dut, 0) == 0:
+            await ClockCycles(dut.clk, 1)
+        trace = []
+        for _ in range(len(want) * 3 + 24):
+            trace.append((pin(dut, 0), pin(dut, 1)))
+            await ClockCycles(dut.clk, 1)
+        return trace
+
+    cap = cocotb.start_soon(capture())
+    await man_send(host, frame)
+    trace = await cap
+    got = [0] + [trace[(k - 1) * 3 + 1][0] for k in range(1, len(want))]
+    assert got == want, f"first diff at half-bit {next(i for i in range(len(want)) if got[i] != want[i])}"
+    bad = [t for t, (p, n) in enumerate(trace[: (len(want) - 1) * 3]) if n != 1 - p]
+    assert not bad, f"differential pin must be the complement; first bad clock {bad[:5]} of {(len(want) - 1) * 3}: {trace[bad[0] - 2: bad[0] + 3]}"
+    for t in range(1, (len(want) - 1) * 3):
+        if trace[t][0] != trace[t - 1][0]:
+            assert t % 3 == 0, f"edge {t % 3} clocks off the 3-clock half-bit grid"
+    end = (len(want) - 1) * 3
+    assert [v for v, _ in trace[end + 2: end + 14]] == [1] * 12, "end of frame: line held high for 2.5 bits"
+
+
+async def man_rx_setup(host, lane=0, hold=5):
+    prog = fw("manchester_rx.pe")
+    await host.load(prog, lane=lane)
+    await host.cfg(CFG_CLKDIV, 1, lane=lane)
+    await host.cfg(CFG_PINCTRL, pinctrl(in_base=0), lane=lane)
+    await host.cfg(CFG_SHIFTCTRL, shiftctrl(in_right=1, autopush=1, push_th=8), lane=lane)
+    await host.cfg(CFG_LINECTRL, lc_manchester(hold=hold), lane=lane)
+    await host.cfg(CFG_EXECCTRL, prog.execctrl(), lane=lane)
+    await host.restart(lane)
+    await host.run(lane)
+
+
+async def man_drive(dut, frame, bit_ns):
+    """Drive a Manchester frame in real time, independent of the chip clock (16 ns)."""
+    half_ps = int(bit_ns * 500)
+    for h in manchester_halves(frame):
+        set_in(dut, 1, h)
+        await Timer(half_ps, unit="ps")
+    set_in(dut, 1, 0)
+
+
+async def man_receive(host, lane=0):
+    got = []
+    while True:
+        w = await host.pop(timeout=5000, lane=lane)
+        if w == 0xFFFF:
+            return got
+        got.append(w >> 8)
+
+
+@cocotb.test()
+async def test_manchester_rx_with_clock_error(dut):
+    """10 Mbps from a sender whose clock is unrelated to the chip clock (6.25 chip clocks per bit), at -1%, 0, +1%."""
+    host = Host(dut, half=4)
+    await reset(dut)
+    set_in(dut, 1, 0)
+    await man_rx_setup(host)
+    random.seed(11)
+    for bit_ns in (100.0, 99.0, 101.0):
+        frame = SHORT_PREAMBLE + [random.randrange(256) for _ in range(5)]
+        rx = cocotb.start_soon(man_receive(host))
+        await man_drive(dut, frame, bit_ns)
+        got = await rx
+        assert got == frame, f"bit {bit_ns} ns: {len(got)} bytes, first diff at {next((i for i in range(min(len(got), len(frame))) if got[i] != frame[i]), None)}"
+        await ClockCycles(dut.clk, 40)
+
+
+@cocotb.test()
+async def test_manchester_loopback_two_lanes(dut):
+    """Lane 0 sends Manchester frames, lane 1 decodes them from the same pin."""
+    host = Host(dut, half=4)
+    await reset(dut)
+
+    async def wire():
+        while True:
+            await RisingEdge(dut.clk)
+            oe, out = int(dut.uio_oe.value), int(dut.uio_out.value)
+            set_in(dut, 1, (out & 1) if oe & 1 else 0)
+
+    cocotb.start_soon(wire())
+    await man_tx_setup(host, lane=0)
+    await man_rx_setup(host, lane=1)
+    for payload in ([0xDE, 0xAD, 0xBE, 0xEF, 0x01], [0x00] * 5, [0xFF] * 5):
+        frame = SHORT_PREAMBLE + payload
+        rx = cocotb.start_soon(man_receive(host, lane=1))
+        await man_send(host, frame, lane=0)
+        got = await rx
+        assert got == frame, f"loopback got {[hex(b) for b in got]}"

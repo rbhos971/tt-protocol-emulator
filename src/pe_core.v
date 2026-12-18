@@ -32,7 +32,7 @@ module pe_core (
   reg [15:0] pinctrl2;
   reg [15:0] crcpoly;
   reg [1:0] crcsrc;
-  reg [3:0] linectrl;
+  reg [14:0] linectrl;
 
   wire [2:0] out_base = pinctrl[2:0];
   wire [2:0] set_base = pinctrl[5:3];
@@ -53,7 +53,10 @@ module pe_core (
   wire lc_nrzi = linectrl[0];
   wire lc_diff = linectrl[1];
   wire [1:0] lc_stuff = linectrl[3:2];
-  wire lc_on = lc_nrzi || lc_diff || (lc_stuff != 2'd0);
+  wire lc_man = linectrl[4];
+  wire [4:0] man_half = linectrl[9:5];
+  wire [4:0] man_hold = linectrl[14:10];
+  wire lc_on = lc_nrzi || lc_diff || (lc_stuff != 2'd0) || lc_man;
   wire tx_stuff_due = (lc_stuff == 2'd1) ? (tx_run == 3'd6) : (lc_stuff == 2'd2) ? (tx_run == 3'd5) : 1'b0;
   wire tx_stuff_bit = (lc_stuff == 2'd2) ? ~tx_last : 1'b0;
   wire rx_stuff_due = (lc_stuff == 2'd1) ? (rx_run == 3'd6) : (lc_stuff == 2'd2) ? (rx_run == 3'd5) : 1'b0;
@@ -80,6 +83,13 @@ module pe_core (
   reg rx_last;
   reg [2:0] rx_run;
   reg stuff_err;
+  reg [4:0] man_tcnt;
+  reg man_prev;
+  reg [4:0] man_hc;
+  reg [5:0] man_idle;
+  reg man_bit;
+  reg man_valid;
+  reg man_eof;
   reg [15:0] divcnt;
 
   assign stuff_err_o = stuff_err;
@@ -218,6 +228,9 @@ module pe_core (
   reg rx_last_n;
   reg [2:0] rx_run_n;
   reg stuff_err_n;
+  reg [4:0] man_tcnt_n;
+  reg man_take;
+  reg man_clear;
   reg coded;
   reg raw;
   reg line;
@@ -255,6 +268,9 @@ module pe_core (
     rx_last_n = rx_last;
     rx_run_n = rx_run;
     stuff_err_n = stuff_err;
+    man_tcnt_n = man_tcnt;
+    man_take = 1'b0;
+    man_clear = 1'b0;
     coded = 1'b0;
     raw = 1'b0;
     line = 1'b0;
@@ -305,7 +321,12 @@ module pe_core (
               default: src = 16'd0;
             endcase
             data = src & nmask(nbits);
-            if (coded) begin
+            if (coded && lc_man) begin
+              raw = man_bit;
+              data = {15'd0, man_bit};
+              if (man_valid) man_take = 1'b1;
+              else if (!man_eof) stall = 1'b1;
+            end else if (coded) begin
               raw = lc_nrzi ? (src[0] == rx_prev) : src[0];
               rx_prev_n = src[0];
               rx_last_n = raw;
@@ -321,7 +342,11 @@ module pe_core (
             else isr_n = (isr << nbits) | data;
             cnt_sum = {1'b0, isr_cnt} + {1'b0, nbits};
             isc_n = (cnt_sum > 6'd16) ? 5'd16 : cnt_sum[4:0];
-            if (coded && rx_stuff_due) begin
+            if (coded && lc_man && !man_valid) begin
+              isr_n = isr;
+              isc_n = isr_cnt;
+              crc_feed = 1'b0;
+            end else if (coded && !lc_man && rx_stuff_due) begin
               if (raw != rx_stuff_bit) stuff_err_n = 1'b1;
               isr_n = isr;
               isc_n = isr_cnt;
@@ -342,7 +367,7 @@ module pe_core (
           3'd3: begin
             coded = lc_on && (arg[7:5] == 3'd0) && (nbits == 5'd1);
             refill = autopull && (osr_cnt >= pull_th);
-            if (coded && tx_stuff_due) begin
+            if (coded && !lc_man && tx_stuff_due) begin
               raw = tx_stuff_bit;
             end else if (refill && txf_empty) begin
               stall = 1'b1;
@@ -371,7 +396,12 @@ module pe_core (
                 default: ;
               endcase
             end
-            if (coded && !stall) begin
+            if (coded && !stall && lc_man) begin
+              line = ~raw;
+              tx_lvl_n = raw;
+              man_tcnt_n = man_half;
+              po_n = wpins(pins_out, out_base, lc_diff ? 4'd2 : 4'd1, {14'd0, ~line, line});
+            end else if (coded && !stall) begin
               line = lc_nrzi ? (raw ? tx_lvl : ~tx_lvl) : raw;
               tx_lvl_n = line;
               tx_last_n = raw;
@@ -410,7 +440,7 @@ module pe_core (
               3'd3: src = isr;
               3'd4: src = osr;
               3'd6: src = crc;
-              3'd7: src = {15'd0, stuff_err};
+              3'd7: src = {14'd0, man_eof, stuff_err};
               default: src = 16'd0;
             endcase
             if (arg[2:0] == 3'd6 && crc_pend) stall = 1'b1;
@@ -444,6 +474,8 @@ module pe_core (
                 tx_run_n = 3'd0;
                 rx_run_n = 3'd0;
                 if (arg[1]) stuff_err_n = 1'b0;
+                man_clear = 1'b1;
+                man_tcnt_n = 5'd0;
               end
               3'd4: oe_n = wpins(pins_oe, set_base, set_cnt, {11'd0, arg[4:0]});
               default: ;
@@ -470,6 +502,9 @@ module pe_core (
           rx_last_n = rx_last;
           rx_run_n = rx_run;
           stuff_err_n = stuff_err;
+          man_tcnt_n = man_tcnt;
+          man_take = 1'b0;
+          man_clear = 1'b0;
         end else begin
           if (crc_feed) begin
             crc_pend_n = 1'b1;
@@ -480,10 +515,43 @@ module pe_core (
         end
         if (side_n != 2'd0) po_n = wpins(po_n, side_base, {2'b0, side_n}, {14'd0, side_val});
       end
+      if (man_tcnt != 5'd0 && man_tcnt_n == man_tcnt) begin
+        man_tcnt_n = man_tcnt - 5'd1;
+        if (man_tcnt == 5'd1) po_n = wpins(po_n, out_base, lc_diff ? 4'd2 : 4'd1, {14'd0, ~tx_lvl, tx_lvl});
+      end
     end
   end
 
   assign imem_addr = pc_n;
+
+  wire man_in = pins_in[in_base];
+  reg man_seen;
+
+  always @(posedge clk) begin
+    if (!rst_n || restart || man_clear) begin
+      man_prev <= man_in;
+      man_hc <= 5'd0;
+      man_idle <= 6'd0;
+      man_bit <= 1'b0;
+      man_valid <= 1'b0;
+      man_eof <= 1'b0;
+      man_seen <= 1'b0;
+    end else begin
+      man_prev <= man_in;
+      if (man_hc != 5'd0) man_hc <= man_hc - 5'd1;
+      if (man_take) man_valid <= 1'b0;
+      if (lc_man && man_in != man_prev && man_hc == 5'd0) begin
+        man_bit <= man_in;
+        man_valid <= 1'b1;
+        man_hc <= man_hold;
+        man_idle <= 6'd0;
+        man_seen <= 1'b1;
+      end else if (man_idle != 6'd63) begin
+        man_idle <= man_idle + 6'd1;
+      end
+      if (lc_man && man_seen && man_idle > {man_hold, 1'b0}) man_eof <= 1'b1;
+    end
+  end
 
   always @(posedge clk) begin
     if (!rst_n) begin
@@ -494,7 +562,7 @@ module pe_core (
       pinctrl2 <= 16'd0;
       crcpoly <= 16'd0;
       crcsrc <= 2'd0;
-      linectrl <= 4'd0;
+      linectrl <= 15'd0;
     end else if (cfg_we) begin
       case (cfg_addr)
         3'd0: clkdiv <= cfg_wdata;
@@ -504,7 +572,7 @@ module pe_core (
         3'd4: pinctrl2 <= cfg_wdata;
         3'd5: crcpoly <= cfg_wdata;
         3'd6: crcsrc <= cfg_wdata[1:0];
-        3'd7: linectrl <= cfg_wdata[3:0];
+        3'd7: linectrl <= cfg_wdata[14:0];
         default: ;
       endcase
     end
@@ -533,6 +601,7 @@ module pe_core (
       rx_last <= 1'b0;
       rx_run <= 3'd0;
       stuff_err <= 1'b0;
+      man_tcnt <= 5'd0;
       divcnt <= 16'd0;
       pins_out <= 8'd0;
       pins_oe <= 8'd0;
@@ -559,6 +628,7 @@ module pe_core (
       rx_last <= rx_last_n;
       rx_run <= rx_run_n;
       stuff_err <= stuff_err_n;
+      man_tcnt <= man_tcnt_n;
       pins_out <= po_n;
       pins_oe <= oe_n;
     end
