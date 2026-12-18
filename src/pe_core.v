@@ -69,6 +69,9 @@ module pe_core (
   reg [4:0] isr_cnt;
   reg [4:0] osr_cnt;
   reg [15:0] crc;
+  reg crc_pend;
+  reg [15:0] crc_pstream;
+  reg [4:0] crc_pn;
   reg tx_lvl;
   reg tx_last;
   reg [2:0] tx_run;
@@ -88,7 +91,7 @@ module pe_core (
   reg rxf_push;
   reg [15:0] rxf_wdata;
 
-  fifo4 u_txf (
+  fifo u_txf (
       .clk(clk),
       .rst_n(rst_n),
       .clr(restart),
@@ -100,7 +103,7 @@ module pe_core (
       .empty(txf_empty)
   );
 
-  fifo4 u_rxf (
+  fifo u_rxf (
       .clk(clk),
       .rst_n(rst_n),
       .clr(restart),
@@ -194,6 +197,9 @@ module pe_core (
   reg [4:0] isc_n;
   reg [4:0] osc_n;
   reg [15:0] crc_n;
+  reg crc_pend_n;
+  reg [15:0] crc_pstream_n;
+  wire [15:0] crc_fwd = crc_pend ? crc_step(crc, crcpoly, crc_pstream, crc_pn) : crc;
   reg crc_feed;
   reg crc_right;
   reg tx_lvl_n;
@@ -226,7 +232,9 @@ module pe_core (
     osr_n = osr;
     isc_n = isr_cnt;
     osc_n = osr_cnt;
-    crc_n = crc;
+    crc_n = crc_fwd;
+    crc_pend_n = 1'b0;
+    crc_pstream_n = 16'd0;
     crc_feed = 1'b0;
     crc_right = 1'b0;
     tx_lvl_n = tx_lvl;
@@ -265,7 +273,7 @@ module pe_core (
               3'd3: cond = (y == 16'd0);
               3'd4: begin cond = (y != 16'd0); y_n = y - 16'd1; end
               3'd5: cond = pins_in[jmp_pin];
-              3'd6: cond = (osr_cnt < pull_th);
+              3'd6: cond = (osr_cnt < pull_th) || (autopull && !txf_empty) || tx_stuff_due;
               default: cond = (x != y);
             endcase
             jump = cond;
@@ -387,7 +395,7 @@ module pe_core (
               3'd2: src = y;
               3'd3: src = isr;
               3'd4: src = osr;
-              3'd6: src = crc;
+              3'd6: src = crc_fwd;
               3'd7: src = {15'd0, stuff_err};
               default: src = 16'd0;
             endcase
@@ -439,7 +447,7 @@ module pe_core (
           txf_pop = 1'b0;
           rxf_push = 1'b0;
           po_n = pins_out;
-          crc_n = crc;
+          crc_n = crc_fwd;
           tx_lvl_n = tx_lvl;
           tx_last_n = tx_last;
           tx_run_n = tx_run;
@@ -448,7 +456,10 @@ module pe_core (
           rx_run_n = rx_run;
           stuff_err_n = stuff_err;
         end else begin
-          if (crc_feed) crc_n = crc_step(crc, crcpoly, crc_right ? bitrev(data) : (data << (5'd16 - nbits)), nbits);
+          if (crc_feed) begin
+            crc_pend_n = 1'b1;
+            crc_pstream_n = crc_right ? bitrev(data) : (data << (5'd16 - nbits));
+          end
           pc_n = jump ? jtarget : next_pc;
           dly_n = delay;
         end
@@ -496,6 +507,9 @@ module pe_core (
       isr_cnt <= 5'd0;
       osr_cnt <= 5'd16;
       crc <= 16'd0;
+      crc_pend <= 1'b0;
+      crc_pstream <= 16'd0;
+      crc_pn <= 5'd0;
       tx_lvl <= 1'b1;
       tx_last <= 1'b0;
       tx_run <= 3'd0;
@@ -518,6 +532,9 @@ module pe_core (
       isr_cnt <= isc_n;
       osr_cnt <= osc_n;
       crc <= crc_n;
+      crc_pend <= crc_pend_n;
+      crc_pstream <= crc_pstream_n;
+      crc_pn <= nbits;
       tx_lvl <= tx_lvl_n;
       tx_last <= tx_last_n;
       tx_run <= tx_run_n;

@@ -2,7 +2,7 @@
 
 A programmable protocol emulator. Instead of fixed UART/SPI/I2C blocks, the chip has four programmable "lanes" that run firmware to bit-bang protocols on 8 shared GPIO pins. The lanes run independently, so for example UART, SPI and I2C can all run at once.
 
-- **Lane core (x4):** runs programs of up to 256 16-bit instructions straight from an IHP SRAM macro. Instructions: `jmp`, `wait`, `in`, `out`, `push`/`pull`, `mov`, `set`, `nop`, with per-instruction delay and side-set, a clock divider, a shift-in and a shift-out register with autopush/autopull, and 4-deep TX/RX FIFOs.
+- **Lane core (x4):** runs programs of up to 256 16-bit instructions straight from an IHP SRAM macro. Instructions: `jmp`, `wait`, `in`, `out`, `push`/`pull`, `mov`, `set`, `nop`, with per-instruction delay and side-set, a clock divider, a shift-in and a shift-out register with autopush/autopull, and 8-deep TX/RX FIFOs.
 - **Host port:** an SPI target on `ui[0..2]`/`uo[7]` lets a host (the RP2350 on the demo board) load programs, write config registers, start/stop the core, and exchange data through the FIFOs.
 - **CRC unit:** a 16-bit CRC register with a programmable polynomial that updates as bits shift through `in` or `out`, so firmware can generate or check CAN, USB and other CRCs at wire speed.
 - **Line coder:** NRZI, USB and CAN bit stuffing/destuffing, and differential output on the pin path, so the same lane can speak line-coded protocols.
@@ -26,7 +26,9 @@ Included firmware:
 | `spi_mode0.pe` | SPI controller, mode 0 | 3 instructions, autopull/autopush |
 | `i2c_controller.pe` | I2C controller | Open-drain on GPIO0/1, clock stretching, start/stop/write/read commands through a jump table |
 | `crc_bytes.pe` | CRC over a byte stream | Uses the CRC unit; any polynomial up to 16 bits |
+| `usb_ls_tx.pe` | Low-speed USB packet transmitter | SYNC, PID, data, on-chip CRC16, NRZI, bit stuffing, differential D-/D+, EOP; every bit exactly 40 clocks at 60 MHz |
+| `usb_ls_rx.pe` | Low-speed USB packet receiver | NRZI decode, destuffing, SE0/EOP detection, CRC16 residue check |
 
 ## External hardware
 
-A host to drive the SPI port (the demo board's RP2350). Whatever the protocol needs on the GPIO side: for example a USB-UART adapter for UART, an SPI device for the SPI controller, or an I2C device plus pull-up resistors (for example 4.7 kOhm to 3.3 V) on GPIO0/GPIO1 for I2C.
+A host to drive the SPI port (the demo board's RP2350). Whatever the protocol needs on the GPIO side: for example a USB-UART adapter for UART, an SPI device for the SPI controller, or an I2C device plus pull-up resistors (for example 4.7 kOhm to 3.3 V) on GPIO0/GPIO1 for I2C. For low-speed USB: D- on GPIO0 and D+ on GPIO1 through a USB level-shifting transceiver or series resistors, with the 1.5 kOhm pull-up on D- (device side), and a crystal-accurate 60 MHz clock.

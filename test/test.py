@@ -7,7 +7,7 @@ import sys
 
 import cocotb
 from cocotb.clock import Clock
-from cocotb.triggers import ClockCycles, RisingEdge
+from cocotb.triggers import ClockCycles, Lock, RisingEdge
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "tools"))
@@ -41,8 +41,12 @@ def set_in(dut, mask, value):
 
 
 class Host:
-    def __init__(self, dut):
+    def __init__(self, dut, half=HALF):
         self.dut = dut
+        self.half = half
+        if not hasattr(dut, "_host_lock"):
+            dut._host_lock = Lock()
+        self.lock = dut._host_lock
 
     def _set(self, cs, sck, mosi):
         self.dut.ui_in.value = cs | sck << 1 | mosi << 2
@@ -51,7 +55,12 @@ class Host:
         return (int(self.dut.uo_out.value) >> 7) & 1
 
     async def xfer(self, data):
+        async with self.lock:
+            return await self._xfer(data)
+
+    async def _xfer(self, data):
         clk = self.dut.clk
+        HALF = self.half
         out = []
         self._set(0, 0, 0)
         await ClockCycles(clk, HALF)
@@ -109,8 +118,8 @@ class Host:
 
     async def pop(self, timeout=200, lane=0):
         for _ in range(timeout):
-            if not (await self.status(lane)) & ST_RXE:
-                r = await self.xfer([0x50 | lane << 2, 0, 0, 0, 0])
+            r = await self.xfer([0x50 | lane << 2, 0, 0, 0, 0])
+            if not r[2] & ST_RXE:
                 return r[3] << 8 | r[4]
         raise AssertionError(f"lane {lane} RX FIFO stayed empty")
 
@@ -1121,3 +1130,225 @@ async def test_gpio_lane_priority(dut):
     await host.push(0, lane=0)
     await ClockCycles(dut.clk, 50)
     assert pin(dut, 0) == 1 and (int(dut.uio_oe.value) & 1), "lane 1 should drive GPIO0 once lane 0 lets go"
+
+
+
+# ---------------------------------------------------------------- low-speed USB
+
+USB_BIT = 40
+PID_DATA0, PID_DATA1, PID_ACK, PID_NAK = 0xC3, 0x4B, 0xD2, 0x5A
+
+
+def usb_crc16(data):
+    return crc_reference(bytes(data), 16, 0x8005, 0xFFFF, True, True, 0xFFFF)
+
+
+def usb_packet_bytes(pid, data=None):
+    out = [0x80, pid]
+    if data is not None:
+        c = usb_crc16(data)
+        out += list(data) + [c & 0xFF, c >> 8]
+    return out
+
+
+def usb_line(pid, data=None):
+    """D- levels for SYNC..CRC (J = 1 on D- for low speed), then EOP as (D-, D+) pairs."""
+    bits = byte_bits(usb_packet_bytes(pid, data), True)
+    return line_encode(bits, stuff="usb", nrzi=True, level=1)
+
+
+def crc_register_after(bits, poly=0x8005, init=0xFFFF):
+    reg = init
+    for b in bits:
+        fb = ((reg >> 15) & 1) ^ b
+        reg = ((reg << 1) & 0xFFFF) ^ (poly if fb else 0)
+    return reg
+
+
+async def capture_usb(dut, nbits):
+    """Wait for the lane to drive J, then record D-/D+ every clock from the first K for nbits + 4 bits."""
+    while not (pin(dut, 0) == 1 and (int(dut.uio_oe.value) & 3) == 3):
+        await ClockCycles(dut.clk, 1)
+    while pin(dut, 0) == 1:
+        await ClockCycles(dut.clk, 1)
+    trace = []
+    for _ in range((nbits + 4) * USB_BIT):
+        trace.append((pin(dut, 0), pin(dut, 1), int(dut.uio_oe.value) & 3))
+        await ClockCycles(dut.clk, 1)
+    return trace
+
+
+def check_usb_trace(trace, want_line):
+    n = len(want_line)
+    mid = [trace[USB_BIT // 2 + k * USB_BIT] for k in range(n + 3)]
+    got = [m for m, _, _ in mid[:n]]
+    assert got == want_line, f"D- first diff at bit {next(i for i in range(n) if got[i] != want_line[i])}\n got  {''.join(map(str, got))}\n want {''.join(map(str, want_line))}"
+    assert all(p == 1 - m for m, p, _ in mid[:n]), "D+ must be the complement of D- during the packet"
+    assert mid[n][:2] == (0, 0) and mid[n + 1][:2] == (0, 0), f"EOP: expected two SE0 bits, got {mid[n]}, {mid[n + 1]}"
+    assert mid[n + 2][:2] == (1, 0), f"EOP: expected J after SE0, got {mid[n + 2]}"
+    assert trace[(n + 3) * USB_BIT + USB_BIT // 2][2] == 0, "bus must be released after EOP"
+    for t in range(1, (n + 3) * USB_BIT):
+        if trace[t][:2] != trace[t - 1][:2]:
+            assert t % USB_BIT == 0, f"line changed {t % USB_BIT} clocks off the 40-clock bit grid (t = {t})"
+
+
+async def usb_tx_setup(host, lane=0):
+    prog = fw("usb_ls_tx.pe")
+    await host.load(prog, lane=lane)
+    await host.cfg(CFG_CLKDIV, 1, lane=lane)
+    await host.cfg(CFG_PINCTRL, pinctrl(out_base=0, set_base=0), lane=lane)
+    await host.cfg(CFG_PINCTRL2, 1 | 2 << 4, lane=lane)
+    await host.cfg(CFG_SHIFTCTRL, shiftctrl(out_right=1, autopull=1, pull_th=8), lane=lane)
+    await host.cfg(CFG_CRCPOLY, 0x8005, lane=lane)
+    await host.cfg(CFG_CRCSRC, 1, lane=lane)
+    await host.cfg(CFG_LINECTRL, LC_NRZI | LC_DIFF | LC_STUFF_USB, lane=lane)
+    await host.cfg(CFG_EXECCTRL, prog.execctrl(), lane=lane)
+    return prog
+
+
+async def usb_send(host, prog, pid, data=None, lane=0):
+    if data is None:
+        entry = prog.labels["hs"]
+    elif len(data) == 0:
+        entry = prog.labels["zlp"]
+    else:
+        entry = 0
+    await host.halt(lane)
+    await host.restart_at(entry, lane=lane)
+    words = [0x80, pid] + list(data or [])
+    for w in words[:8]:
+        await host.push(w, lane=lane)
+    await host.run(lane)
+    for w in words[8:]:
+        await host.push(w, lane=lane)
+
+
+@cocotb.test()
+async def test_usb_ls_tx_data_packet(dut):
+    host = Host(dut, half=4)
+    await reset(dut)
+    prog = await usb_tx_setup(host)
+    data = [0xFF, 0xFF, 0x01, 0x80, 0x3F, 0xC0, 0x7E, 0x00]
+    want = usb_line(PID_DATA0, data)
+    assert len(want) > 8 * (len(data) + 4), "payload should force bit stuffing"
+    cap = cocotb.start_soon(capture_usb(dut, len(want)))
+    await usb_send(host, prog, PID_DATA0, data)
+    check_usb_trace(await cap, want)
+
+
+@cocotb.test()
+async def test_usb_ls_tx_odd_zlp_handshake(dut):
+    host = Host(dut, half=4)
+    await reset(dut)
+    prog = await usb_tx_setup(host)
+    for pid, data in ((PID_DATA1, [0x12, 0xFE, 0x7F]), (PID_DATA0, []), (PID_ACK, None), (PID_NAK, None)):
+        want = usb_line(pid, data)
+        cap = cocotb.start_soon(capture_usb(dut, len(want)))
+        await usb_send(host, prog, pid, data)
+        check_usb_trace(await cap, want)
+
+
+async def usb_rx_setup(host, lane=0):
+    prog = fw("usb_ls_rx.pe")
+    await host.load(prog, lane=lane)
+    await host.cfg(CFG_CLKDIV, 1, lane=lane)
+    await host.cfg(CFG_PINCTRL, pinctrl(in_base=0), lane=lane)
+    await host.cfg(CFG_PINCTRL2, 1 << 8, lane=lane)
+    await host.cfg(CFG_SHIFTCTRL, shiftctrl(out_right=1, in_right=1, autopush=1, push_th=8), lane=lane)
+    await host.cfg(CFG_CRCPOLY, 0x8005, lane=lane)
+    await host.cfg(CFG_CRCSRC, 2, lane=lane)
+    await host.cfg(CFG_LINECTRL, LC_NRZI | LC_STUFF_USB, lane=lane)
+    await host.cfg(CFG_EXECCTRL, prog.execctrl(), lane=lane)
+    await host.restart(lane)
+    await host.run(lane)
+    return prog
+
+
+async def usb_drive_packet(dut, pid, data=None, phase=0):
+    line = usb_line(pid, data)
+    await ClockCycles(dut.clk, phase)
+    for lvl in line:
+        set_in(dut, 3, lvl | (1 - lvl) << 1)
+        await ClockCycles(dut.clk, USB_BIT)
+    for pair in ((0, 0), (0, 0), (1, 0)):
+        set_in(dut, 3, pair[0] | pair[1] << 1)
+        await ClockCycles(dut.clk, USB_BIT)
+
+
+async def usb_receive(host, lane=0):
+    words = []
+    while True:
+        w = await host.pop(timeout=5000, lane=lane)
+        if w == 0xFFFF:
+            crc = await host.pop(timeout=5000, lane=lane)
+            return [x >> 8 for x in words], crc
+        words.append(w)
+
+
+@cocotb.test()
+async def test_usb_ls_rx_packets(dut):
+    host = Host(dut, half=4)
+    await reset(dut)
+    set_in(dut, 3, 1)
+    await usb_rx_setup(host)
+    residue = None
+    for k, (pid, data) in enumerate(((PID_DATA0, [0xFF, 0xFF, 0x01, 0x80, 0x3F, 0xC0, 0x7E, 0x00]), (PID_ACK, None), (PID_DATA1, [0xA5]))):
+        rx = cocotb.start_soon(usb_receive(host))
+        await usb_drive_packet(dut, pid, data, phase=7 * k)
+        got, crc = await rx
+        assert got == usb_packet_bytes(pid, data), f"received {[hex(b) for b in got]}"
+        if data is not None:
+            want = crc_register_after(byte_bits(usb_packet_bytes(pid, data)[2:], True))
+            residue = residue or want
+            assert want == residue == 0x800D, f"reference residue {want:#06x}"
+            assert crc == want, f"CRC check value {crc:#06x}, want {want:#06x}"
+        await ClockCycles(dut.clk, 3 * USB_BIT)
+    assert not (await host.status()) & ST_STUFF_ERR
+
+
+@cocotb.test()
+async def test_usb_ls_rx_detects_bad_crc(dut):
+    host = Host(dut, half=4)
+    await reset(dut)
+    set_in(dut, 3, 1)
+    await usb_rx_setup(host)
+    bad = [0x80, PID_DATA0, 0x10, 0x20, 0x00, 0x00]
+    line = line_encode(byte_bits(bad, True), stuff="usb", nrzi=True, level=1)
+    rx = cocotb.start_soon(usb_receive(host))
+    for lvl in line:
+        set_in(dut, 3, lvl | (1 - lvl) << 1)
+        await ClockCycles(dut.clk, USB_BIT)
+    for pair in ((0, 0), (0, 0), (1, 0)):
+        set_in(dut, 3, pair[0] | pair[1] << 1)
+        await ClockCycles(dut.clk, USB_BIT)
+    got, crc = await rx
+    assert got == bad
+    assert crc != 0x800D, "a corrupted CRC must not give the good-packet residue"
+
+
+async def usb_bus(dut):
+    """Low-speed bus: a driven line follows the chip, an undriven one idles at J (D- pulled up)."""
+    while True:
+        await RisingEdge(dut.clk)
+        oe = int(dut.uio_oe.value)
+        out = int(dut.uio_out.value)
+        dm = (out & 1) if oe & 1 else 1
+        dp = ((out >> 1) & 1) if oe & 2 else 0
+        set_in(dut, 3, dm | dp << 1)
+
+
+@cocotb.test()
+async def test_usb_ls_loopback_two_lanes(dut):
+    """Lane 0 transmits USB packets, lane 1 receives them from the same pins."""
+    host = Host(dut, half=4)
+    await reset(dut)
+    cocotb.start_soon(usb_bus(dut))
+    tx = await usb_tx_setup(host, lane=0)
+    await usb_rx_setup(host, lane=1)
+    for pid, data in ((PID_DATA1, [0x00, 0x01, 0xFF, 0xFE, 0x80, 0x7F, 0x3C]), (PID_NAK, None), (PID_DATA0, [])):
+        rx = cocotb.start_soon(usb_receive(host, lane=1))
+        await usb_send(host, tx, pid, data, lane=0)
+        got, crc = await rx
+        assert got == usb_packet_bytes(pid, data), f"lane 1 received {[hex(b) for b in got]}"
+        if data is not None:
+            assert crc == 0x800D, f"lane 1 CRC check {crc:#06x}"

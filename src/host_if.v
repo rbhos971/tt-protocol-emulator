@@ -59,6 +59,7 @@ module host_if (
   reg [7:0] b2;
   reg [15:0] resp;
   reg [1:0] rd_wait;
+  reg [7:0] st_cap;
 
   wire [7:0] nb = {sh, mosi_s[1]};
   wire [7:0] op = cmd[7] ? cmd : {cmd[7:4], 2'b00, cmd[1:0]};
@@ -96,6 +97,7 @@ module host_if (
       b2 <= 8'd0;
       resp <= 16'd0;
       rd_wait <= 2'd0;
+      st_cap <= 8'd0;
     end else begin
       restart <= 4'd0;
       cfg_we <= 1'b0;
@@ -118,6 +120,7 @@ module host_if (
             3'd0: begin
               cmd <= nb;
               lane <= nb_lane;
+              st_cap <= status;
               case (nb_op)
                 8'h30: run[nb_lane] <= 1'b1;
                 8'h31: run[nb_lane] <= 1'b0;
@@ -179,7 +182,8 @@ module host_if (
             end
             default: ;
           endcase
-          if (idx == 3'd2) miso_sr <= resp[15:8];
+          if (idx == 3'd1 && op == 8'h50) miso_sr <= st_cap;
+          else if (idx == 3'd2) miso_sr <= resp[15:8];
           else if (idx == 3'd3) miso_sr <= resp[7:0];
           else miso_sr <= 8'd0;
         end

@@ -1,0 +1,84 @@
+; Low-speed USB (1.5 Mbps) packet transmitter. clkdiv 1 at 60 MHz: one bit = 40 ticks.
+; D- = out_base = set_base (GPIO0), D+ = out_base + 1 (GPIO1). LINECTRL = NRZI | differential | USB stuffing.
+; SHIFTCTRL: shift out right, autopull at 8. CRCPOLY = 0x8005, CRCSRC = out. PINCTRL2: out_count 1, set_count 2.
+;
+; Per packet the host restarts the lane, pushes 0x80 (SYNC), the PID byte and the data bytes (one byte
+; per FIFO word), and runs the lane. The lane sends SYNC, PID, data, the CRC16 of the data (computed on
+; the fly by the CRC unit) and EOP, then releases the bus.
+; Entry points (restart at address): 0 = data packet, zlp = DATA0/DATA1 with no data (CRC 0x0000),
+; hs = packet with no data field and no CRC (ACK, NAK, STALL).
+; Every path takes exactly 40 ticks per bit.
+    set pins, 1
+    set pindirs, 3
+    set coder, 1
+    set x, 15
+hdr:
+    out pins, 1 [28]
+    jmp x-- hdr_next [3]
+    mov crc, ~null [5]
+    jmp data
+hdr_next:
+    nop [5]
+    jmp hdr
+data:
+    out pins, 1 [28]
+    jmp !osre data_next [3]
+    mov x, ~crc
+    mov osr, ::x
+    nop [4]
+crc_lo:
+    out pins, 1 [28]
+    jmp !osre crc_lo_next [3]
+    mov osr, osr
+    nop [5]
+crc_hi:
+    out pins, 1 [28]
+    jmp !osre crc_hi_next [3]
+eop:
+    nop [6]
+se0:
+    set pins, 0 [31]
+    nop [31]
+    nop [15]
+    set pins, 1 [31]
+    nop [7]
+    set pindirs, 0
+park:
+    jmp park
+data_next:
+    nop [5]
+    jmp data
+crc_lo_next:
+    nop [5]
+    jmp crc_lo
+crc_hi_next:
+    nop [5]
+    jmp crc_hi
+
+zlp:
+    set pins, 1
+    set pindirs, 3
+    set coder, 1
+    set x, 15
+zhdr:
+    out pins, 1 [28]
+    jmp x-- zhdr_next [3]
+    mov osr, null [5]
+    jmp crc_lo
+zhdr_next:
+    nop [5]
+    jmp zhdr
+
+hs:
+    set pins, 1
+    set pindirs, 3
+    set coder, 1
+    set x, 15
+hshdr:
+    out pins, 1 [28]
+    jmp x-- hshdr_next [3]
+    nop [5]
+    jmp se0
+hshdr_next:
+    nop [5]
+    jmp hshdr

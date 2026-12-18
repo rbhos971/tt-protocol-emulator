@@ -1,8 +1,8 @@
-# Protocol emulator: v4 ISA and host interface
+# Protocol emulator: v5 ISA and host interface
 
 ## Overview
 
-Four independent programmable lanes share 8 GPIO pins (`uio[7:0]`). Each lane has its own 256 x 16-bit program SRAM, configuration registers, CRC unit, line coder and two 4-entry 16-bit FIFOs. A host (the RP2350 on the demo board) loads programs, writes configuration registers and exchanges data with every lane over one small SPI port.
+Four independent programmable lanes share 8 GPIO pins (`uio[7:0]`). Each lane has its own 256 x 16-bit program SRAM, configuration registers, CRC unit, line coder and two 8-entry 16-bit FIFOs. A host (the RP2350 on the demo board) loads programs, writes configuration registers and exchanges data with every lane over one small SPI port.
 
 All lanes read the same synchronized GPIO inputs. When several lanes drive the same pin, the lowest-numbered lane with that pin's direction set to output wins.
 
@@ -39,7 +39,7 @@ With `.side_set 0` that gives `jmp` a delay of 0-3, with `.side_set 1` one side 
 
 | op | Mnemonic | Argument | Behavior |
 |---|---|---|---|
-| 0 | `jmp cond, addr` | `[10:8]` cond, `[7:0]` addr | Jump if cond: always, `!x`, `x--`, `!y`, `y--`, `pin` (`jmp_pin`), `!osre`, `x!=y`. `x--`/`y--` test non-zero, then decrement. |
+| 0 | `jmp cond, addr` | `[10:8]` cond, `[7:0]` addr | Jump if cond: always, `!x`, `x--`, `!y`, `y--`, `pin` (`jmp_pin`), `!osre`, `x!=y`. `!osre` means the OSR still holds unshifted bits; with autopull on it also counts words waiting in the TX FIFO and a pending stuff bit, so it reads as "more to send". `x--`/`y--` test non-zero, then decrement. |
 | 1 | `wait pol pin n` | `[7]` pol, `[2:0]` pin | Stall until pin `in_base + n` equals pol (relative, so programs can be moved to other pins). |
 | 2 | `in src, bits` | `[7:5]` src, `[4:0]` bits | Shift bits from pins (at `in_base`), x, y, null, isr, osr into ISR. Autopush at `push_th`. |
 | 3 | `out dst, bits` | `[7:5]` dst, `[4:0]` bits | Shift bits out of OSR to pins (`out_base`, `out_count`), x, y, null, pindirs, pc. Autopull at `pull_th`. |
@@ -95,7 +95,7 @@ One command per CS_n frame, MSB first. Read data always comes back in bytes 3 an
 | `30` / `31` / `32` | Run / halt / restart at address 0 (reset PC, registers, pins, FIFOs) |
 | `33 addr` | Restart at `addr` |
 | `40 hi lo` | Push word into TX FIFO (dropped if full) |
-| `50 xx xx HI LO` | Pop RX FIFO (0 if empty) |
+| `50 xx ST HI LO` | Pop RX FIFO. Byte 2 is the lane status from before the pop (bit 2 set = the FIFO was empty and HI LO are 0), so one frame both checks and pops |
 | `60 xx xx ST xx` | Status: `[0]` tx empty, `[1]` tx full, `[2]` rx empty, `[3]` rx full, `[4]` running, `[5]` stuff error |
 | `70 addr hi lo` | Write SRAM word (core halted) |
 | `71 addr xx HI LO` | Read SRAM word (core halted) |

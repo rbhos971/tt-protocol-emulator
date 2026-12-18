@@ -1,0 +1,36 @@
+; Low-speed USB (1.5 Mbps) packet receiver. clkdiv 1 at 60 MHz: one bit = 40 ticks.
+; D- = in_base (GPIO0), D+ = in_base + 1 = jmp_pin (GPIO1). LINECTRL = NRZI | USB stuffing.
+; SHIFTCTRL: shift in right, autopush at 8, shift out right. CRCPOLY = 0x8005, CRCSRC = in.
+;
+; Pushes every byte of the packet (SYNC, PID, data, CRC) as byte << 8, then 0xFFFF at EOP,
+; then the CRC register. The CRC covers everything after the PID, including the received
+; CRC16, so for a good data packet it ends at the USB residue 0x800D.
+; Every path takes exactly 40 ticks per bit; samples are taken about mid-bit.
+.wrap_target
+    set coder, 1
+    wait 1 pin 0
+    wait 0 pin 0
+    set x, 15 [19]
+hdr:
+    in pins, 1 [31]
+    jmp x-- hdr_next [3]
+    mov crc, ~null [3]
+body:
+    in pins, 1 [30]
+    jmp pin hi [3]
+    mov osr, pins
+    out y, 1
+    jmp !y eop [1]
+    jmp body
+hi:
+    nop [3]
+    jmp body
+hdr_next:
+    nop [2]
+    jmp hdr
+eop:
+    mov isr, ~null
+    push block
+    mov isr, crc
+    push block
+.wrap
