@@ -28,6 +28,12 @@ jobs:
           for f in "$d"/nom_slow_1p08V_125C/max*.rpt; do echo "##### $f"; head -c 60000 "$f"; done
           echo "=== worst endpoints"
           grep -hE "VIOLATED|slack" "$d"/nom_slow_1p08V_125C/*.rpt | head -40
+          echo "=== path summary (slow corner): slack startpoint -> endpoint"
+          for f in "$d"/nom_slow_1p08V_125C/*.rpt; do
+            awk -v F="$(basename $f)" '/^Startpoint:/{s=$2} /^Endpoint:/{e=$2} /slack \(/{print $1, s, "->", e, F}' "$f"
+          done | sort -g | awk '{k=$2; sub(/\[.*/, "", k); gsub(/_[0-9]+_$/, "_N_", k); if (!(k in seen)) {seen[k]=1; print}}' | head -60
+          echo "=== path count per report"
+          grep -c "^Startpoint" "$d"/nom_slow_1p08V_125C/*.rpt || true
 
   precheck:
     needs: gds

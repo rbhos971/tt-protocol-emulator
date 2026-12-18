@@ -63,6 +63,9 @@ module pe_core (
   wire rx_stuff_bit = (lc_stuff == 2'd2) ? ~rx_last : 1'b0;
 
   reg [7:0] pc;
+  reg [15:0] ir;
+  reg ir_v;
+  reg [7:0] fpc;
   reg primed;
   reg [4:0] dly;
   reg [15:0] x;
@@ -101,6 +104,8 @@ module pe_core (
   wire [15:0] div_reload = (clkdiv <= 16'd1) ? 16'd0 : clkdiv - 16'd1;
 
   wire [15:0] txf_rdata;
+  wire txf_one;
+  wire rxf_one;
   reg txf_pop;
   reg rxf_push;
   reg [15:0] rxf_wdata;
@@ -114,7 +119,8 @@ module pe_core (
       .pop(txf_pop),
       .rdata(txf_rdata),
       .full(txf_full),
-      .empty(txf_empty)
+      .empty(txf_empty),
+      .one(txf_one)
   );
 
   fifo u_rxf (
@@ -126,7 +132,8 @@ module pe_core (
       .pop(rxf_pop),
       .rdata(rxf_rdata),
       .full(rxf_full),
-      .empty(rxf_empty)
+      .empty(rxf_empty),
+      .one(rxf_one)
   );
 
   function [7:0] wpins;
@@ -187,13 +194,12 @@ module pe_core (
     end
   endfunction
 
-  wire [15:0] instr = imem_rdata;
+  wire [15:0] instr = ir;
   wire [2:0] op = instr[15:13];
   wire is_jmp = (op == 3'd0);
   wire [4:0] df = is_jmp ? {instr[12:11], 3'd0} : instr[12:8];
   wire [7:0] arg = instr[7:0];
   wire [4:0] nbits = (arg[4:0] == 5'd0 || arg[4:0] > 5'd16) ? 5'd16 : arg[4:0];
-  wire [7:0] next_pc = (pc == wrap_top) ? wrap_bot : pc + 8'd1;
 
   reg [4:0] delay;
   reg [1:0] side_val;
@@ -205,7 +211,6 @@ module pe_core (
     endcase
   end
 
-  reg [7:0] pc_n;
   reg [4:0] dly_n;
   reg [15:0] x_n;
   reg [15:0] y_n;
@@ -239,14 +244,12 @@ module pe_core (
   reg stall;
   reg jump;
   reg [7:0] jtarget;
-  reg cond;
   reg refill;
   reg [15:0] src;
   reg [15:0] data;
   reg [5:0] cnt_sum;
 
   always @(*) begin
-    pc_n = pc;
     dly_n = dly;
     x_n = x;
     y_n = y;
@@ -282,7 +285,6 @@ module pe_core (
     stall = 1'b0;
     jump = 1'b0;
     jtarget = 8'd0;
-    cond = 1'b0;
     refill = 1'b0;
     src = 16'd0;
     data = 16'd0;
@@ -290,21 +292,11 @@ module pe_core (
     if (active) begin
       if (dly != 5'd0) begin
         dly_n = dly - 5'd1;
-      end else begin
+      end else if (ir_v) begin
         case (op)
           3'd0: begin
-            case (instr[10:8])
-              3'd0: cond = 1'b1;
-              3'd1: cond = (x == 16'd0);
-              3'd2: begin cond = (x != 16'd0); x_n = x - 16'd1; end
-              3'd3: cond = (y == 16'd0);
-              3'd4: begin cond = (y != 16'd0); y_n = y - 16'd1; end
-              3'd5: cond = pins_in[jmp_pin];
-              3'd6: cond = (osr_cnt < pull_th) || (autopull && !txf_empty) || tx_stuff_due;
-              default: cond = (x != y);
-            endcase
-            jump = cond;
-            jtarget = arg;
+            if (instr[10:8] == 3'd2) x_n = x - 16'd1;
+            if (instr[10:8] == 3'd4) y_n = y - 16'd1;
           end
           3'd1: begin
             src = rpins(pins_in, in_base);
@@ -510,7 +502,6 @@ module pe_core (
             crc_pend_n = 1'b1;
             crc_pstream_n = crc_right ? bitrev(crc_src) : crc_src;
           end
-          pc_n = jump ? jtarget : next_pc;
           dly_n = delay;
         end
         if (side_n != 2'd0) po_n = wpins(po_n, side_base, {2'b0, side_n}, {14'd0, side_val});
@@ -522,7 +513,43 @@ module pe_core (
     end
   end
 
-  assign imem_addr = pc_n;
+  // Two-stage fetch: ir holds the executing instruction, the SRAM output holds the
+  // next one (at fpc). The fetch address is the successor of whichever instruction
+  // executes next, with jump conditions evaluated on the state that instruction
+  // will see (forwarded from the executing instruction when it completes now).
+  function [7:0] succ;
+    input [13:0] w;
+    input [7:0] p;
+    input x0, xnz, y0, ynz, pin, osre, xney;
+    reg c;
+    begin
+      case (w[10:8])
+        3'd0: c = 1'b1;
+        3'd1: c = x0;
+        3'd2: c = xnz;
+        3'd3: c = y0;
+        3'd4: c = ynz;
+        3'd5: c = pin;
+        3'd6: c = osre;
+        default: c = xney;
+      endcase
+      if (w[13:11] == 3'd0 && c) succ = w[7:0];
+      else succ = (p == wrap_top) ? wrap_bot : p + 8'd1;
+    end
+  endfunction
+
+  wire complete = active && (dly == 5'd0) && ir_v && !stall;
+  wire redirect = complete && jump;
+  wire adv = (complete && !jump) || (run && primed && !ir_v);
+  wire txf_empty_n = txf_empty ? !txf_push : (txf_one && txf_pop && !txf_push);
+  wire stuff_due_n = (lc_stuff == 2'd1) ? (tx_run_n == 3'd6) : (lc_stuff == 2'd2) ? (tx_run_n == 3'd5) : 1'b0;
+  wire osre_n = (osc_n < pull_th) || (autopull && !txf_empty_n) || stuff_due_n;
+  wire osre_c = (osr_cnt < pull_th) || (autopull && !txf_empty) || tx_stuff_due;
+  wire jpin = pins_in[jmp_pin];
+  wire [7:0] fa_adv = succ({imem_rdata[15:13], imem_rdata[10:0]}, fpc, x_n == 16'd0, x_n != 16'd0, y_n == 16'd0, y_n != 16'd0, jpin, osre_n, x_n != y_n);
+  wire [7:0] fa_hold = succ({ir[15:13], ir[10:0]}, pc, x == 16'd0, x != 16'd0, y == 16'd0, y != 16'd0, jpin, osre_c, x != y);
+  wire [7:0] fa = redirect ? jtarget : adv ? fa_adv : ir_v ? fa_hold : fpc;
+  assign imem_addr = fa;
 
   wire man_in = pins_in[in_base];
   reg man_seen;
@@ -581,6 +608,9 @@ module pe_core (
   always @(posedge clk) begin
     if (!rst_n || restart) begin
       pc <= restart ? start_pc : 8'd0;
+      fpc <= restart ? start_pc : 8'd0;
+      ir <= 16'd0;
+      ir_v <= 1'b0;
       primed <= 1'b0;
       dly <= 5'd0;
       x <= 16'd0;
@@ -608,7 +638,14 @@ module pe_core (
     end else begin
       primed <= run;
       if (run && primed) divcnt <= tick ? div_reload : divcnt - 16'd1;
-      pc <= pc_n;
+      fpc <= fa;
+      if (adv) begin
+        pc <= fpc;
+        ir <= imem_rdata;
+        ir_v <= 1'b1;
+      end else if (redirect) begin
+        ir_v <= 1'b0;
+      end
       dly <= dly_n;
       x <= x_n;
       y <= y_n;
@@ -634,6 +671,6 @@ module pe_core (
     end
   end
 
-  wire _unused = &{pinctrl[15:14], shiftctrl[15:14], pinctrl2[15:11], 1'b0};
+  wire _unused = &{rxf_one, pinctrl[15:14], shiftctrl[15:14], pinctrl2[15:11], 1'b0};
 
 endmodule

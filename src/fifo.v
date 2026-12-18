@@ -11,7 +11,8 @@ module fifo #(
     input wire pop,
     output wire [15:0] rdata,
     output wire full,
-    output wire empty
+    output wire empty,
+    output wire one
 );
 
   reg [15:0] mem [0:(1 << AW) - 1];
@@ -21,6 +22,8 @@ module fifo #(
   assign empty = (wptr == rptr);
   assign full = (wptr[AW-1:0] == rptr[AW-1:0]) && (wptr[AW] != rptr[AW]);
   assign rdata = mem[rptr[AW-1:0]];
+  wire [AW:0] count = wptr - rptr;
+  assign one = (count == {{AW{1'b0}}, 1'b1});
 
   always @(posedge clk) begin
     if (!rst_n || clr) begin
