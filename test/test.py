@@ -30,11 +30,16 @@ async def reset(dut):
     await ClockCycles(dut.clk, 10)
 
 
-async def uart_send(dut, byte):
+async def pulse(dut, pin, byte):
     dut.ui_in.value = byte
-    dut.uio_in.value = 1
+    dut.uio_in.value = 1 << pin
     await ClockCycles(dut.clk, 4)
     dut.uio_in.value = 0
+    await ClockCycles(dut.clk, 4)
+
+
+async def uart_send(dut, byte):
+    await pulse(dut, 0, byte)
 
 
 async def uart_recv(dut):
@@ -71,3 +76,36 @@ async def test_uart_bytes(dut):
         while busy(dut):
             await ClockCycles(dut.clk, 1)
         dut._log.info(f"ok {v:#04x}")
+
+
+async def play_and_check(dut, msg):
+    for b in msg:
+        await pulse(dut, 1, b)
+    got = []
+
+    async def rx_all():
+        for _ in msg:
+            got.append(await uart_recv(dut))
+
+    rx = cocotb.start_soon(rx_all())
+    await pulse(dut, 2, 0)
+    await rx
+    assert bytes(got) == msg, f"expected {msg!r}, got {bytes(got)!r}"
+    while busy(dut):
+        await ClockCycles(dut.clk, 1)
+
+
+@cocotb.test()
+async def test_sram_play(dut):
+    await reset(dut)
+    await play_and_check(dut, b"Hello")
+    await ClockCycles(dut.clk, 50)
+    assert tx(dut) == 1 and busy(dut) == 0
+
+
+@cocotb.test()
+async def test_sram_random(dut):
+    await reset(dut)
+    random.seed(2)
+    msg = bytes(random.randrange(256) for _ in range(12))
+    await play_and_check(dut, msg)

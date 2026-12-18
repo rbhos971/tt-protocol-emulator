@@ -3,7 +3,7 @@ project:
   title:        "Programmable Protocol Emulator"      # Project title
   author:       "Rohan Bhosale"      # Your name
   discord:      ""      # Your discord username, for communication and automatically assigning you a Tapeout role (optional)
-  description:  "Programmable bit-bang protocol emulator (v0: UART TX pipe-cleaner)"      # One line description of what your project does
+  description:  "Programmable bit-bang protocol emulator (v0: UART TX + SRAM message buffer)"      # One line description of what your project does
   language:     "Verilog" # other examples include SystemVerilog, Amaranth, VHDL, etc
   clock_hz:     60000000       # Clock frequency in Hz (or 0 if not applicable)
 
@@ -19,6 +19,7 @@ project:
   source_files:
     - "project.v"
     - "uart_tx.v"
+    - "sram_bb.v"
 
 # The pinout of your project. Leave unused pins blank. DO NOT delete or add any pins.
 # This section is for the datasheet/website. Use descriptive names (e.g., RX, TX, MOSI, SCL, SEG_A, etc.).
@@ -45,8 +46,8 @@ pinout:
 
   # Bidirectional pins
   uio[0]: "SEND"
-  uio[1]: ""
-  uio[2]: ""
+  uio[1]: "WRITE"
+  uio[2]: "PLAY"
   uio[3]: ""
   uio[4]: ""
   uio[5]: ""
