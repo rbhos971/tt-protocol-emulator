@@ -41,12 +41,15 @@
   },
 
   "//": "Macro views straight from the PDK (sg13cmos5l_sram is a link to sg13g2_sram).",
-  "//": "The instance sits at the bottom left, flipped (FS) so that its pins (on its bottom edge) face up",
-  "//": "towards the logic. x = 3.36 puts the macro's power columns right under the PDN stripes (defined by FP_PDN_* below).",
+  "//": "Four instances (one per lane) along the bottom edge, flipped (FS) so that their pins (on the bottom edge) face up",
+  "//": "towards the logic. x = 3.36 + 24 * 11.24 * n keeps every macro's power columns under the PDN stripes (pitch 4 * 11.24).",
   "MACROS": {
     "RM_IHPSG13_1P_256x16_c2_bm_bist": {
       "instances": {
-        "sram": { "location": [3.36, 3.78], "orientation": "FS" }
+        "sram0": { "location": [3.36, 3.78], "orientation": "FS" },
+        "sram1": { "location": [273.12, 3.78], "orientation": "FS" },
+        "sram2": { "location": [542.88, 3.78], "orientation": "FS" },
+        "sram3": { "location": [812.64, 3.78], "orientation": "FS" }
       },
       "gds": ["pdk_dir::libs.ref/sg13cmos5l_sram/gds/RM_IHPSG13_1P_256x16_c2_bm_bist.gds"],
       "lef": ["pdk_dir::libs.ref/sg13cmos5l_sram/lef/RM_IHPSG13_1P_256x16_c2_bm_bist.lef"],
@@ -60,8 +63,14 @@
 
   "//": "The SRAM has two supply rails (VDD!, VDDARRAY!) and one ground rail (VSS!).",
   "PDN_MACRO_CONNECTIONS": [
-    "sram VPWR VGND VDD! VSS!",
-    "sram VPWR VGND VDDARRAY! VSS!"
+    "sram0 VPWR VGND VDD! VSS!",
+    "sram0 VPWR VGND VDDARRAY! VSS!",
+    "sram1 VPWR VGND VDD! VSS!",
+    "sram1 VPWR VGND VDDARRAY! VSS!",
+    "sram2 VPWR VGND VDD! VSS!",
+    "sram2 VPWR VGND VDDARRAY! VSS!",
+    "sram3 VPWR VGND VDD! VSS!",
+    "sram3 VPWR VGND VDDARRAY! VSS!"
   ],
 
   "//": "PDN: Skip connecting the SRAM by pdngen; it is powered by ExtendPowerStripes instead.",

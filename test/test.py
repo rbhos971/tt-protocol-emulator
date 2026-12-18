@@ -33,6 +33,13 @@ def shiftctrl(out_right=1, in_right=1, autopull=0, autopush=0, pull_th=16, push_
     return out_right | in_right << 1 | autopull << 2 | autopush << 3 | (pull_th & 31) << 4 | (push_th & 31) << 9
 
 
+def set_in(dut, mask, value):
+    cur = getattr(dut, "_uio_shadow", 0)
+    cur = (cur & ~mask) | (value & mask)
+    dut._uio_shadow = cur
+    dut.uio_in.value = cur
+
+
 class Host:
     def __init__(self, dut):
         self.dut = dut
@@ -64,45 +71,54 @@ class Host:
         await ClockCycles(clk, HALF)
         return out
 
-    async def load(self, prog):
+    async def load(self, prog, lane=0):
         for i, w in enumerate(prog.words):
-            await self.xfer([0x10, prog.origin + i, w >> 8, w & 0xFF])
+            await self.xfer([0x10 | lane << 2, prog.origin + i, w >> 8, w & 0xFF])
 
-    async def cfg(self, reg, val):
-        await self.xfer([0x20, reg, val >> 8, val & 0xFF])
+    async def cfg(self, reg, val, lane=0):
+        await self.xfer([0x20 | lane << 2, reg, val >> 8, val & 0xFF])
 
-    async def run(self):
-        await self.xfer([0x30])
+    async def run(self, lane=0):
+        await self.xfer([0x30 | lane << 2])
 
-    async def halt(self):
-        await self.xfer([0x31])
+    async def halt(self, lane=0):
+        await self.xfer([0x31 | lane << 2])
 
-    async def restart(self):
-        await self.xfer([0x32])
+    async def restart(self, lane=0):
+        await self.xfer([0x32 | lane << 2])
 
-    async def restart_at(self, addr):
-        await self.xfer([0x33, addr])
+    async def restart_at(self, addr, lane=0):
+        await self.xfer([0x33 | lane << 2, addr])
 
-    async def status(self):
-        return (await self.xfer([0x60, 0, 0, 0]))[3]
+    async def run_mask(self, mask):
+        await self.xfer([0x80, mask])
 
-    async def push(self, v):
-        while (await self.status()) & ST_TXF:
+    async def halt_mask(self, mask):
+        await self.xfer([0x81, mask])
+
+    async def restart_mask(self, mask):
+        await self.xfer([0x82, mask])
+
+    async def status(self, lane=0):
+        return (await self.xfer([0x60 | lane << 2, 0, 0, 0]))[3]
+
+    async def push(self, v, lane=0):
+        while (await self.status(lane)) & ST_TXF:
             pass
-        await self.xfer([0x40, (v >> 8) & 0xFF, v & 0xFF])
+        await self.xfer([0x40 | lane << 2, (v >> 8) & 0xFF, v & 0xFF])
 
-    async def pop(self, timeout=200):
+    async def pop(self, timeout=200, lane=0):
         for _ in range(timeout):
-            if not (await self.status()) & ST_RXE:
-                r = await self.xfer([0x50, 0, 0, 0, 0])
+            if not (await self.status(lane)) & ST_RXE:
+                r = await self.xfer([0x50 | lane << 2, 0, 0, 0, 0])
                 return r[3] << 8 | r[4]
-        raise AssertionError("RX FIFO stayed empty")
+        raise AssertionError(f"lane {lane} RX FIFO stayed empty")
 
-    async def sram_write(self, a, v):
-        await self.xfer([0x70, a, v >> 8, v & 0xFF])
+    async def sram_write(self, a, v, lane=0):
+        await self.xfer([0x70 | lane << 2, a, v >> 8, v & 0xFF])
 
-    async def sram_read(self, a):
-        r = await self.xfer([0x71, a, 0, 0, 0])
+    async def sram_read(self, a, lane=0):
+        r = await self.xfer([0x71 | lane << 2, a, 0, 0, 0])
         return r[3] << 8 | r[4]
 
 
@@ -110,6 +126,7 @@ async def reset(dut):
     cocotb.start_soon(Clock(dut.clk, 16, unit="ns").start())
     dut.ena.value = 1
     dut.ui_in.value = 1
+    dut._uio_shadow = 0
     dut.uio_in.value = 0
     dut.rst_n.value = 0
     await ClockCycles(dut.clk, 10)
@@ -218,7 +235,7 @@ async def spi_target_model(dut, resp, received, sck=1, mosi=2, miso=3):
     prev = 0
     rx = 0
     nrx = 0
-    dut.uio_in.value = bits[0] << miso
+    set_in(dut, 1 << miso, bits[0] << miso)
     while True:
         await RisingEdge(dut.clk)
         s = pin(dut, sck)
@@ -231,7 +248,7 @@ async def spi_target_model(dut, resp, received, sck=1, mosi=2, miso=3):
         if prev and not s:
             k = min(k + 1, len(bits) - 1)
             cur = bits[k]
-            dut.uio_in.value = cur << miso
+            set_in(dut, 1 << miso, cur << miso)
         prev = s
 
 
@@ -421,8 +438,9 @@ async def test_switch_resident_programs(dut):
 class I2CTarget:
     """I2C target on an open-drain bus: SDA = GPIO0, SCL = GPIO1. 256-byte memory with a register pointer."""
 
-    def __init__(self, dut, addr=0x50, stretch_after_byte=None, stretch_clks=0):
+    def __init__(self, dut, addr=0x50, stretch_after_byte=None, stretch_clks=0, sda_pin=0):
         self.dut = dut
+        self.sda_pin = sda_pin
         self.addr = addr
         self.mem = [0] * 256
         self.ptr = 0
@@ -459,9 +477,10 @@ class I2CTarget:
             await RisingEdge(dut.clk)
             if self.scl_hold:
                 self.scl_hold -= 1
-            sda = 0 if (self._chip_low(0) or self.sda_low) else 1
-            scl = 0 if (self._chip_low(1) or self.scl_hold) else 1
-            dut.uio_in.value = sda | scl << 1
+            p = self.sda_pin
+            sda = 0 if (self._chip_low(p) or self.sda_low) else 1
+            scl = 0 if (self._chip_low(p + 1) or self.scl_hold) else 1
+            set_in(dut, 3 << p, (sda | scl << 1) << p)
             if scl and pscl and psda and not sda:
                 self.starts += 1
                 self.mode, self.i, self.byte, self.first = "addr", -1, 0, True
@@ -521,27 +540,28 @@ class I2CTarget:
 
 
 class I2CController:
-    def __init__(self, host, prog, clkdiv):
+    def __init__(self, host, prog, clkdiv, lane=0):
         self.host = host
         self.lab = prog.labels
         self.clkdiv = clkdiv
+        self.lane = lane
 
     async def start(self):
-        await self.host.push(self.lab["start"] << 8)
+        await self.host.push(self.lab["start"] << 8, lane=self.lane)
 
     async def stop(self):
-        await self.host.push(self.lab["stop"] << 8)
-        while not (await self.host.status()) & ST_TXE:
+        await self.host.push(self.lab["stop"] << 8, lane=self.lane)
+        while not (await self.host.status(self.lane)) & ST_TXE:
             pass
         await ClockCycles(self.host.dut.clk, 20 * self.clkdiv)
 
     async def write(self, b):
-        await self.host.push(self.lab["write"] << 8 | b)
-        return (await self.host.pop()) & 1
+        await self.host.push(self.lab["write"] << 8 | b, lane=self.lane)
+        return (await self.host.pop(lane=self.lane)) & 1
 
     async def read(self, nack=False):
-        await self.host.push(self.lab["read"] << 8 | (0x80 if nack else 0))
-        return (await self.host.pop()) & 0xFF
+        await self.host.push(self.lab["read"] << 8 | (0x80 if nack else 0), lane=self.lane)
+        return (await self.host.pop(lane=self.lane)) & 0xFF
 
     async def write_regs(self, addr, reg, data):
         await self.start()
@@ -855,7 +875,7 @@ async def test_can_stuff_tx(dut):
 
 async def start_line_rx(dut, linectrl, in_right, clkdiv=30):
     host = await reset(dut)
-    dut.uio_in.value = 1
+    set_in(dut, 1, 1)
     prog = assemble("""
         set coder, 1
         wait 0 pin 0
@@ -878,9 +898,9 @@ async def start_line_rx(dut, linectrl, in_right, clkdiv=30):
 
 async def drive_line(dut, bits, bit_clks):
     for b in bits:
-        dut.uio_in.value = b
+        set_in(dut, 1, b)
         await ClockCycles(dut.clk, bit_clks)
-    dut.uio_in.value = 1
+    set_in(dut, 1, 1)
 
 
 @cocotb.test()
@@ -943,3 +963,161 @@ async def test_crc_skips_stuff_bits(dut):
     got = await host.pop()
     want = crc_reference(b"\xff\xff", 16, 0x8005, 0xFFFF, True, False, 0)
     assert got == want, f"CRC over stuffed data {got:#06x}, want {want:#06x} (stuff bits must not count)"
+
+
+@cocotb.test()
+async def test_four_lanes_concurrent(dut):
+    """UART on lane 0, SPI on lane 1, I2C on lane 2 and an echo program on lane 3, all running at once."""
+    host = await reset(dut)
+    uart, spi, i2c_fw = fw("uart_tx.pe"), fw("spi_mode0.pe"), fw("i2c_controller.pe")
+    echo = assemble("""
+    .wrap_target
+        pull block
+        mov isr, ~osr
+        push block
+    .wrap
+    """)
+
+    await host.load(uart, lane=0)
+    await host.cfg(CFG_CLKDIV, 65, lane=0)
+    await host.cfg(CFG_PINCTRL, pinctrl(out_base=0, set_base=0), lane=0)
+    await host.cfg(CFG_PINCTRL2, 1 | 1 << 4, lane=0)
+    await host.cfg(CFG_SHIFTCTRL, shiftctrl(out_right=1), lane=0)
+    await host.cfg(CFG_EXECCTRL, uart.execctrl(), lane=0)
+
+    await host.load(spi, lane=1)
+    await host.cfg(CFG_CLKDIV, 8, lane=1)
+    await host.cfg(CFG_PINCTRL, pinctrl(out_base=2, set_base=1, in_base=3, side_base=1, side_n=1), lane=1)
+    await host.cfg(CFG_PINCTRL2, 1 | 2 << 4, lane=1)
+    await host.cfg(CFG_SHIFTCTRL, shiftctrl(out_right=0, in_right=0, autopull=1, autopush=1, pull_th=8, push_th=8), lane=1)
+    await host.cfg(CFG_EXECCTRL, spi.execctrl(), lane=1)
+
+    await host.load(i2c_fw, lane=2)
+    await host.cfg(CFG_CLKDIV, 15, lane=2)
+    await host.cfg(CFG_PINCTRL, pinctrl(out_base=4, set_base=5, in_base=4), lane=2)
+    await host.cfg(CFG_PINCTRL2, 1 | 1 << 4, lane=2)
+    await host.cfg(CFG_SHIFTCTRL, shiftctrl(out_right=0, in_right=0), lane=2)
+    await host.cfg(CFG_EXECCTRL, i2c_fw.execctrl(), lane=2)
+
+    await host.load(echo, lane=3)
+    await host.cfg(CFG_EXECCTRL, echo.execctrl(), lane=3)
+
+    seen_spi = []
+    spi_resp = [0x3C, 0xC3, 0x5A, 0xA5]
+    cocotb.start_soon(spi_target_model(dut, spi_resp, seen_spi))
+    target = I2CTarget(dut, sda_pin=4)
+    cocotb.start_soon(target.run())
+
+    await host.restart_mask(0xF)
+    await host.run_mask(0xF)
+    await ClockCycles(dut.clk, 4 * 65)
+    for lane in range(4):
+        assert (await host.status(lane)) & ST_RUN, f"lane {lane} should be running"
+
+    uart_msg = [0x48, 0x69, 0x21]
+    uart_got = []
+
+    async def uart_rx():
+        for _ in uart_msg:
+            uart_got.append(await uart_recv(dut, 65 * 8))
+
+    rx = cocotb.start_soon(uart_rx())
+    for b in uart_msg:
+        await host.push(b, lane=0)
+
+    spi_tx = [0x11, 0x22, 0x33, 0x44]
+    spi_got = []
+    for b in spi_tx:
+        await host.push(b << 8, lane=1)
+    for _ in spi_tx:
+        spi_got.append(await host.pop(lane=1) & 0xFF)
+
+    i2c = I2CController(host, i2c_fw, 15, lane=2)
+    acks = await i2c.write_regs(0x50, 0x20, [0xCA, 0xFE])
+    _, i2c_got = await i2c.read_regs(0x50, 0x20, 2)
+
+    await host.push(0x1234, lane=3)
+    echo_got = await host.pop(lane=3)
+
+    await rx
+    assert uart_got == uart_msg, f"UART {uart_got}"
+    assert seen_spi == spi_tx and spi_got == spi_resp, f"SPI target saw {seen_spi}, controller read {spi_got}"
+    assert acks == [0, 0, 0, 0] and i2c_got == [0xCA, 0xFE], f"I2C acks {acks}, read {i2c_got}"
+    assert echo_got == 0xEDCB, f"echo {echo_got:#06x}"
+
+
+@cocotb.test()
+async def test_lane_srams_are_separate(dut):
+    host = await reset(dut)
+    for lane in range(4):
+        await host.sram_write(0x42, 0x1000 * (lane + 1) + lane, lane=lane)
+    for lane in range(4):
+        got = await host.sram_read(0x42, lane=lane)
+        assert got == 0x1000 * (lane + 1) + lane, f"lane {lane} SRAM read {got:#06x}"
+
+
+async def count_edges(dut, pin_idx, clks):
+    n = 0
+    prev = pin(dut, pin_idx)
+    for _ in range(clks):
+        await ClockCycles(dut.clk, 1)
+        cur = pin(dut, pin_idx)
+        n += cur != prev
+        prev = cur
+    return n
+
+
+@cocotb.test()
+async def test_halt_one_lane(dut):
+    host = await reset(dut)
+    for lane in (0, 1):
+        prog = assemble("""
+            set pindirs, 1
+        .wrap_target
+            set pins, 1 [3]
+            set pins, 0 [3]
+        .wrap
+        """)
+        await host.load(prog, lane=lane)
+        await host.cfg(CFG_PINCTRL, pinctrl(set_base=lane), lane=lane)
+        await host.cfg(CFG_PINCTRL2, 1 << 4, lane=lane)
+        await host.cfg(CFG_CLKDIV, 10, lane=lane)
+        await host.cfg(CFG_EXECCTRL, prog.execctrl(), lane=lane)
+    await host.restart_mask(0x3)
+    await host.run_mask(0x3)
+    await ClockCycles(dut.clk, 200)
+    assert await count_edges(dut, 0, 800) >= 8 and await count_edges(dut, 1, 800) >= 8
+    await host.halt(lane=1)
+    assert await count_edges(dut, 1, 800) == 0, "lane 1 pin kept toggling after halt"
+    assert await count_edges(dut, 0, 800) >= 8, "lane 0 stopped when lane 1 was halted"
+    assert (await host.status(0)) & ST_RUN and not (await host.status(1)) & ST_RUN
+
+
+@cocotb.test()
+async def test_gpio_lane_priority(dut):
+    host = await reset(dut)
+    first = assemble("""
+        set pindirs, 1
+        set pins, 0
+        pull block
+        set pindirs, 0
+    park:
+        jmp park
+    """)
+    second = assemble("""
+        set pindirs, 1
+        set pins, 1
+    park:
+        jmp park
+    """)
+    await host.load(first, lane=0)
+    await host.load(second, lane=1)
+    for lane in (0, 1):
+        await host.cfg(CFG_PINCTRL2, 1 << 4, lane=lane)
+    await host.restart_mask(0x3)
+    await host.run_mask(0x3)
+    await ClockCycles(dut.clk, 50)
+    assert pin(dut, 0) == 0, "lane 0 (driving 0) must win over lane 1 (driving 1) on GPIO0"
+    await host.push(0, lane=0)
+    await ClockCycles(dut.clk, 50)
+    assert pin(dut, 0) == 1 and (int(dut.uio_oe.value) & 1), "lane 1 should drive GPIO0 once lane 0 lets go"

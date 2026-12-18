@@ -272,7 +272,8 @@ module pe_core (
             jtarget = arg;
           end
           3'd1: begin
-            stall = (pins_in[arg[2:0]] != arg[7]);
+            src = rpins(pins_in, in_base);
+            stall = (src[{1'b0, arg[2:0]}] != arg[7]);
           end
           3'd2: begin
             coded = lc_on && (arg[7:5] == 3'd0) && (nbits == 5'd1);

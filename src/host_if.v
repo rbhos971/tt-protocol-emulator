@@ -7,26 +7,27 @@ module host_if (
     input wire hsck,
     input wire hmosi,
     output wire hmiso,
-    output reg run,
-    output reg restart,
+    output reg [3:0] run,
+    output reg [3:0] restart,
     output reg [7:0] start_pc,
+    output reg [1:0] lane,
     output reg cfg_we,
     output reg [2:0] cfg_addr,
     output reg [15:0] cfg_wdata,
     output reg txf_push,
     output reg [15:0] txf_wdata,
-    input wire txf_full,
-    input wire txf_empty,
+    input wire [3:0] txf_full,
+    input wire [3:0] txf_empty,
     output reg rxf_pop,
-    input wire [15:0] rxf_rdata,
-    input wire rxf_full,
-    input wire rxf_empty,
-    input wire stuff_err,
+    input wire [63:0] rxf_rdata,
+    input wire [3:0] rxf_full,
+    input wire [3:0] rxf_empty,
+    input wire [3:0] stuff_err,
     output reg sram_men,
     output reg sram_wen,
     output reg [7:0] sram_addr,
     output reg [15:0] sram_din,
-    input wire [15:0] sram_dout
+    input wire [63:0] sram_dout
 );
 
   reg [1:0] cs_s;
@@ -60,15 +61,22 @@ module host_if (
   reg [1:0] rd_wait;
 
   wire [7:0] nb = {sh, mosi_s[1]};
-  wire [7:0] status = {2'd0, stuff_err, run, rxf_full, rxf_empty, txf_full, txf_empty};
+  wire [7:0] op = cmd[7] ? cmd : {cmd[7:4], 2'b00, cmd[1:0]};
+  wire [7:0] nb_op = nb[7] ? nb : {nb[7:4], 2'b00, nb[1:0]};
+  wire [1:0] nb_lane = nb[7] ? 2'd0 : nb[3:2];
+
+  wire [15:0] rx_word = rxf_rdata[{nb_lane, 4'd0} +: 16];
+  wire [15:0] sram_word = sram_dout[{lane, 4'd0} +: 16];
+  wire [7:0] status = {2'd0, stuff_err[nb_lane], run[nb_lane], rxf_full[nb_lane], rxf_empty[nb_lane], txf_full[nb_lane], txf_empty[nb_lane]};
 
   assign hmiso = miso_sr[7];
 
   always @(posedge clk) begin
     if (!rst_n) begin
-      run <= 1'b0;
-      restart <= 1'b0;
+      run <= 4'd0;
+      restart <= 4'd0;
       start_pc <= 8'd0;
+      lane <= 2'd0;
       cfg_we <= 1'b0;
       cfg_addr <= 3'd0;
       cfg_wdata <= 16'd0;
@@ -89,14 +97,14 @@ module host_if (
       resp <= 16'd0;
       rd_wait <= 2'd0;
     end else begin
-      restart <= 1'b0;
+      restart <= 4'd0;
       cfg_we <= 1'b0;
       txf_push <= 1'b0;
       rxf_pop <= 1'b0;
       sram_men <= 1'b0;
       sram_wen <= 1'b0;
       if (rd_wait != 2'd0) rd_wait <= rd_wait - 2'd1;
-      if (rd_wait == 2'd1) resp <= sram_dout;
+      if (rd_wait == 2'd1) resp <= sram_word;
       if (!cs_act) begin
         bitcnt <= 3'd0;
         idx <= 3'd0;
@@ -109,16 +117,17 @@ module host_if (
           case (idx)
             3'd0: begin
               cmd <= nb;
-              case (nb)
-                8'h30: run <= 1'b1;
-                8'h31: run <= 1'b0;
+              lane <= nb_lane;
+              case (nb_op)
+                8'h30: run[nb_lane] <= 1'b1;
+                8'h31: run[nb_lane] <= 1'b0;
                 8'h32: begin
-                  restart <= 1'b1;
+                  restart[nb_lane] <= 1'b1;
                   start_pc <= 8'd0;
                 end
                 8'h50: begin
-                  resp <= rxf_empty ? 16'd0 : rxf_rdata;
-                  rxf_pop <= ~rxf_empty;
+                  resp <= rxf_empty[nb_lane] ? 16'd0 : rx_word;
+                  rxf_pop <= ~rxf_empty[nb_lane];
                 end
                 8'h60: resp <= {status, 8'd0};
                 default: ;
@@ -126,25 +135,34 @@ module host_if (
             end
             3'd1: begin
               b1 <= nb;
-              if (cmd == 8'h33) begin
-                restart <= 1'b1;
-                start_pc <= nb;
-              end
-              if (cmd == 8'h71) begin
-                sram_men <= 1'b1;
-                sram_addr <= nb;
-                rd_wait <= 2'd2;
-              end
+              case (op)
+                8'h33: begin
+                  restart[lane] <= 1'b1;
+                  start_pc <= nb;
+                end
+                8'h71: begin
+                  sram_men <= 1'b1;
+                  sram_addr <= nb;
+                  rd_wait <= 2'd2;
+                end
+                8'h80: run <= run | nb[3:0];
+                8'h81: run <= run & ~nb[3:0];
+                8'h82: begin
+                  restart <= nb[3:0];
+                  start_pc <= 8'd0;
+                end
+                default: ;
+              endcase
             end
             3'd2: begin
               b2 <= nb;
-              if (cmd == 8'h40) begin
+              if (op == 8'h40) begin
                 txf_push <= 1'b1;
                 txf_wdata <= {b1, nb};
               end
             end
             3'd3: begin
-              case (cmd)
+              case (op)
                 8'h20: begin
                   cfg_we <= 1'b1;
                   cfg_addr <= b1[2:0];

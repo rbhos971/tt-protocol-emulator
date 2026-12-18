@@ -1,8 +1,10 @@
-# Protocol emulator core: v3 ISA and host interface
+# Protocol emulator: v4 ISA and host interface
 
 ## Overview
 
-One programmable lane drives 8 GPIO pins (`uio[7:0]`). A host (the RP2350 on the demo board) loads programs into a 256 x 16-bit SRAM over a small SPI port, writes configuration registers, and talks to the running program through two 4-entry 16-bit FIFOs.
+Four independent programmable lanes share 8 GPIO pins (`uio[7:0]`). Each lane has its own 256 x 16-bit program SRAM, configuration registers, CRC unit, line coder and two 4-entry 16-bit FIFOs. A host (the RP2350 on the demo board) loads programs, writes configuration registers and exchanges data with every lane over one small SPI port.
+
+All lanes read the same synchronized GPIO inputs. When several lanes drive the same pin, the lowest-numbered lane with that pin's direction set to output wins.
 
 The core fetches instructions straight from the SRAM. The SRAM is addressed with the next PC, so the core still executes one instruction per tick with no branch penalty. Several programs can sit in the SRAM at once, and the host can start any of them by address. While the core runs it owns the SRAM; the host can read and write it only while the core is halted.
 
@@ -38,7 +40,7 @@ With `.side_set 0` that gives `jmp` a delay of 0-3, with `.side_set 1` one side 
 | op | Mnemonic | Argument | Behavior |
 |---|---|---|---|
 | 0 | `jmp cond, addr` | `[10:8]` cond, `[7:0]` addr | Jump if cond: always, `!x`, `x--`, `!y`, `y--`, `pin` (`jmp_pin`), `!osre`, `x!=y`. `x--`/`y--` test non-zero, then decrement. |
-| 1 | `wait pol pin n` | `[7]` pol, `[2:0]` pin | Stall until GPIO n equals pol. |
+| 1 | `wait pol pin n` | `[7]` pol, `[2:0]` pin | Stall until pin `in_base + n` equals pol (relative, so programs can be moved to other pins). |
 | 2 | `in src, bits` | `[7:5]` src, `[4:0]` bits | Shift bits from pins (at `in_base`), x, y, null, isr, osr into ISR. Autopush at `push_th`. |
 | 3 | `out dst, bits` | `[7:5]` dst, `[4:0]` bits | Shift bits out of OSR to pins (`out_base`, `out_count`), x, y, null, pindirs, pc. Autopull at `pull_th`. |
 | 4 | `push`/`pull [block|noblock]` | `[7]` pull, `[6]` block | Push ISR to RX FIFO and clear it, or pull TX FIFO into OSR. Non-blocking pull of an empty FIFO copies X. |
@@ -84,7 +86,7 @@ Reset the coder at the start of each packet with `set coder, v`.
 
 ## Host SPI commands
 
-One command per CS_n frame, MSB first. Read data always comes back in bytes 3 and 4 (0-indexed) of the frame.
+One command per CS_n frame, MSB first. Read data always comes back in bytes 3 and 4 (0-indexed) of the frame. For commands `10` to `7x`, bits `[3:2]` of the command byte select the lane (so `14` writes lane 1's SRAM, `68` reads lane 2's status); the codes below are for lane 0.
 
 | Frame | Effect |
 |---|---|
@@ -97,6 +99,7 @@ One command per CS_n frame, MSB first. Read data always comes back in bytes 3 an
 | `60 xx xx ST xx` | Status: `[0]` tx empty, `[1]` tx full, `[2]` rx empty, `[3]` rx full, `[4]` running, `[5]` stuff error |
 | `70 addr hi lo` | Write SRAM word (core halted) |
 | `71 addr xx HI LO` | Read SRAM word (core halted) |
+| `80 mask` / `81 mask` / `82 mask` | Run / halt / restart every lane whose bit is set in `mask`, in the same clock cycle |
 
 ## Assembler
 
