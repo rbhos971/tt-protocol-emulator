@@ -68,16 +68,10 @@ module pe_core #(
   wire [4:0] man_half = linectrl[9:5];
   wire [4:0] man_hold = linectrl[14:10];
   reg [7:0] irq_q;
-  reg [7:0] irq_clr_q;
-  wire [7:0] irq_v = irq_q & ~irq_clr_q;
+  wire [7:0] irq_v = irq_q;
   always @(posedge clk) begin
-    if (!rst_n) begin
-      irq_q <= 8'd0;
-      irq_clr_q <= 8'd0;
-    end else begin
-      irq_q <= irq_in;
-      irq_clr_q <= irq_clr;
-    end
+    if (!rst_n) irq_q <= 8'd0;
+    else irq_q <= irq_in & ~irq_clr;
   end
 
   wire lc_rcv = (RCV != 0) && linectrl[15];
