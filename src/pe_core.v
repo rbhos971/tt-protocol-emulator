@@ -67,6 +67,19 @@ module pe_core #(
   wire lc_man = linectrl[4];
   wire [4:0] man_half = linectrl[9:5];
   wire [4:0] man_hold = linectrl[14:10];
+  reg [7:0] irq_q;
+  reg [7:0] irq_clr_q;
+  wire [7:0] irq_v = irq_q & ~irq_clr_q;
+  always @(posedge clk) begin
+    if (!rst_n) begin
+      irq_q <= 8'd0;
+      irq_clr_q <= 8'd0;
+    end else begin
+      irq_q <= irq_in;
+      irq_clr_q <= irq_clr;
+    end
+  end
+
   wire lc_rcv = (RCV != 0) && linectrl[15];
   wire mon_en = (RCV != 0) && pinctrl2[11];
   wire lc_on = lc_nrzi || lc_diff || (lc_stuff != 2'd0) || lc_man;
@@ -342,7 +355,7 @@ module pe_core #(
           end
           3'd1: begin
             if (arg[6:5] == 2'd1) begin
-              stall = (irq_in[arg[2:0]] != arg[7]);
+              stall = (irq_v[arg[2:0]] != arg[7]);
               if (arg[7]) irq_clr[arg[2:0]] = 1'b1;
             end else begin
               src = rpins(pins_in, in_base);

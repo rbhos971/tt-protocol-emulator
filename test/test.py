@@ -2565,8 +2565,31 @@ async def test_irq_ping_pong(dut):
     await ClockCycles(dut.clk, 800)
     x1 = int(dut.user_project.g_lane[0].u_core.x.value)
     await host.xfer([0x81, 0x03])
-    assert x0 - x1 == 100, f"{x0 - x1} round trips in 800 clocks: each must take exactly 8 (1 clock per flag hop)"
+    assert x0 - x1 == 80, f"{x0 - x1} round trips in 800 clocks: each must take exactly 10 (2 clocks per flag hop)"
     assert await flags(host) & 0xFC == 0, "no stray flags"
+
+
+@cocotb.test()
+async def test_irq_consumed_once(dut):
+    """wait 1 irq consumes the flag: the lane's own delayed copy must not let it pass a second time."""
+    host = await reset(dut)
+    await load_run(host, 0, """
+        set x, 0
+        irq set 2
+        wait 1 irq 2
+        wait 1 irq 2
+        set x, 2
+    stop:
+        jmp stop
+    """)
+    await host.xfer([0x80, 0x01])
+    await ClockCycles(dut.clk, 60)
+    assert int(dut.user_project.g_lane[0].u_core.x.value) == 0, "back-to-back second wait must block"
+    assert await flags(host) & 0x04 == 0, "flag consumed"
+    await host.xfer([0x84, 0x04])
+    await ClockCycles(dut.clk, 20)
+    assert int(dut.user_project.g_lane[0].u_core.x.value) == 2, "host set releases it"
+    assert await flags(host) & 0x04 == 0
 
 
 @cocotb.test()
