@@ -7,7 +7,9 @@ ui_in[2] = MOSI, uo_out[7] = MISO (SPI mode 0, SCK below clk / 8). See docs/isa.
 Layers:
   * a transport moves bytes: its xfer(list_of_bytes) returns the bytes read back
   * ProtoEmu speaks the host command set (load, configure, run, FIFOs, SRAM)
-  * Uart, SpiController, I2CController and UsbLs set up a lane with the matching firmware
+  * Uart, SpiController, I2CController, UsbLs and Ethernet10 set up lanes with the matching firmware
+  * FastPortPio streams FIFO words through the fast parallel port (ui_in[7:3] / uo_out[4:0]) with
+    two RP2350 PIO programs, for protocols faster than the SPI port can feed (10BASE-T)
 """
 
 NUM_LANES = 4
@@ -20,6 +22,7 @@ CFG_PINCTRL2 = 4
 CFG_CRCPOLY = 5
 CFG_CRCSRC = 6
 CFG_LINECTRL = 7
+CFG_CRCPOLYLO = 8
 
 ST_TX_EMPTY = 1 << 0
 ST_TX_FULL = 1 << 1
@@ -36,6 +39,17 @@ LC_STUFF_CAN = 2 << 2
 CRCSRC_OFF = 0
 CRCSRC_OUT = 1
 CRCSRC_IN = 2
+CRC32 = 1 << 2
+CRC_APPEND = 1 << 3
+CRC_APPEND_INV = 1 << 4
+
+LC_MAN = 1 << 4
+
+FP_ON = 8
+FP_POP = 4
+
+ETH_POLY = 0x04C11DB7
+ETH_RESIDUE = 0xC704DD7B
 
 
 def pinctrl(out_base=0, set_base=0, in_base=0, side_base=0, side_n=0):
@@ -93,12 +107,20 @@ class ProtoEmu:
     def restart_mask(self, mask):
         self.xfer([0x82, mask & 0xF])
 
+    def fast_mode(self, lane, pop=False):
+        """Point the fast port at a lane: pop=False pushes into its TX FIFO, pop=True drains its RX FIFO.
+        While on, uo_out[4:0] carry the port instead of the GPIO mirror."""
+        self.xfer([0x83, FP_ON | (FP_POP if pop else 0) | (lane & 3)])
+
+    def fast_off(self):
+        self.xfer([0x83, 0])
+
     def status(self, lane=0):
         return self.xfer([self._cmd(0x60, lane), 0, 0, 0])[3]
 
     # configuration and program memory
     def cfg(self, reg, value, lane=0):
-        self.xfer([self._cmd(0x20, lane), reg & 7, (value >> 8) & 0xFF, value & 0xFF])
+        self.xfer([self._cmd(0x20, lane), reg & 15, (value >> 8) & 0xFF, value & 0xFF])
 
     def sram_write(self, addr, value, lane=0):
         self.xfer([self._cmd(0x70, lane), addr & 0xFF, (value >> 8) & 0xFF, value & 0xFF])
@@ -141,7 +163,7 @@ class ProtoEmu:
         raise ProtoEmuError("lane %d RX FIFO stayed empty" % lane)
 
     def setup_lane(self, lane, image, clkdiv=0, pins=0, pins2=pinctrl2(), shift=shiftctrl(),
-                   crcpoly=0, crcsrc=CRCSRC_OFF, line=0, start=None, run=True):
+                   crcpoly=0, crcsrc=CRCSRC_OFF, line=0, start=None, run=True, crcpolylo=0):
         """Halt a lane, load firmware and configuration, restart it and (by default) run it."""
         self.halt(lane)
         self.load(image, lane)
@@ -150,6 +172,7 @@ class ProtoEmu:
         self.cfg(CFG_PINCTRL2, pins2, lane)
         self.cfg(CFG_SHIFTCTRL, shift, lane)
         self.cfg(CFG_CRCPOLY, crcpoly, lane)
+        self.cfg(CFG_CRCPOLYLO, crcpolylo, lane)
         self.cfg(CFG_CRCSRC, crcsrc, lane)
         self.cfg(CFG_LINECTRL, line, lane)
         self.cfg(CFG_EXECCTRL, execctrl(image), lane)
@@ -348,3 +371,119 @@ def demoboard_transport(tt=None):
     for pin in (cs, sck, mosi):
         pin.mode = Pin.OUT
     return SoftSpi(cs, sck, mosi, p.uo_out7)
+
+
+def man_line(half=0, hold=0, diff=False):
+    return LC_MAN | (half & 31) << 5 | (hold & 31) << 10 | (LC_DIFF if diff else 0)
+
+
+class Ethernet10:
+    """10BASE-T frames. TD+ = td (TD- = td + 1), RD = rd. Needs a 60 MHz clock. The transmitter
+    sends link pulses while idle and appends the FCS itself; the receiver checks it.
+    fast: a FastPortPio for frames longer than about 16 bytes (the SPI port is too slow to keep up)."""
+
+    def __init__(self, emu, images, tx_lane=0, rx_lane=1, td=0, rd=2, fast=None):
+        self.emu, self.tx_lane, self.rx_lane, self.fast = emu, tx_lane, rx_lane, fast
+        crc = dict(crcpoly=ETH_POLY >> 16, crcpolylo=ETH_POLY & 0xFFFF)
+        emu.setup_lane(tx_lane, images["ethernet_tx"], clkdiv=1, pins=pinctrl(out_base=td, set_base=td),
+                       pins2=pinctrl2(2, 2), shift=shiftctrl(out_right=1, autopull=1, pull_th=16),
+                       crcsrc=CRCSRC_OUT | CRC32 | CRC_APPEND | CRC_APPEND_INV | 32 << 5,
+                       line=man_line(half=3, diff=True), **crc)
+        if rx_lane is not None:
+            emu.setup_lane(rx_lane, images["ethernet_rx"], clkdiv=1, pins=pinctrl(in_base=rd),
+                           shift=shiftctrl(in_right=1, autopush=1, push_th=8),
+                           crcsrc=CRCSRC_IN | CRC32, line=man_line(hold=5), **crc)
+
+    def send(self, frame):
+        """frame: destination MAC through payload (even length); preamble, SFD and FCS are added on chip."""
+        if len(frame) % 2:
+            raise ProtoEmuError("frame length must be even")
+        words = [frame[i] | frame[i + 1] << 8 for i in range(0, len(frame), 2)]
+        lane = self.tx_lane
+        self.emu.halt(lane)
+        if self.fast:
+            self.emu.fast_mode(lane)
+            self.fast.push_words(words[:8])
+            self.emu.run(lane)
+            self.fast.push_words(words[8:])
+        else:
+            for w in words[:8]:
+                self.emu.push(w, lane)
+            self.emu.run(lane)
+            for w in words[8:]:
+                self.emu.push(w, lane)
+
+    def receive(self, timeout=100000):
+        """Returns (frame bytes including the FCS, fcs_ok)."""
+        if self.fast:
+            self.emu.fast_mode(self.rx_lane, pop=True)
+            pop = self.fast.pop_word
+        else:
+            def pop():
+                return self.emu.pop(self.rx_lane, timeout)
+        got = []
+        while True:
+            w = pop()
+            if w == 0xFFFF:
+                residue = pop() << 16 | pop()
+                return got, residue == ETH_RESIDUE
+            got.append(w >> 8)
+
+
+class FastPortPio:
+    """RP2350 side of the fast port (MicroPython, rp2 module). Not yet run on hardware.
+    data_gpio: GPIO wired to ui_in[3] (ui_in[3..6] = nibble, consecutive), strobe_gpio: ui_in[7],
+    flag_gpio: uo_out[0] (uo_out[0..4] consecutive; [3:0] nibble out, [4] full/empty flag).
+    freq must not exceed the chip clock: each step is 4 or 8 PIO cycles, which keeps the
+    nibble stable around every strobe toggle and the strobe level well over the chip's
+    2-flop synchronizer. At 50 MHz one 16-bit word takes about 0.7 us (10BASE-T needs one per 1.6 us)."""
+
+    def __init__(self, data_gpio, strobe_gpio, flag_gpio, freq=50_000_000, sm_push=4, sm_pop=5):
+        import rp2
+        from machine import Pin
+        P = rp2.PIO
+
+        @rp2.asm_pio(out_init=(P.OUT_LOW,) * 4, sideset_init=P.OUT_LOW, out_shiftdir=P.SHIFT_LEFT,
+                     autopull=True, pull_thresh=16)
+        def push_prog():
+            wait(0, pin, 0).side(0)        # noqa: F821  flag = TX FIFO full
+            out(pins, 4).side(0)[3]        # noqa: F821
+            nop().side(1)[3]               # noqa: F821
+            out(pins, 4).side(1)[3]        # noqa: F821
+            nop().side(0)[3]               # noqa: F821
+            out(pins, 4).side(0)[3]        # noqa: F821
+            nop().side(1)[3]               # noqa: F821
+            out(pins, 4).side(1)[3]        # noqa: F821
+            nop().side(0)[7]               # noqa: F821
+
+        @rp2.asm_pio(sideset_init=P.OUT_LOW, in_shiftdir=P.SHIFT_LEFT, autopush=True, push_thresh=16)
+        def pop_prog():
+            wait(0, pin, 4).side(0)        # noqa: F821  flag = RX FIFO empty
+            in_(pins, 4).side(0)           # noqa: F821
+            nop().side(1)[7]               # noqa: F821
+            in_(pins, 4).side(1)           # noqa: F821
+            nop().side(0)[7]               # noqa: F821
+            in_(pins, 4).side(0)           # noqa: F821
+            nop().side(1)[7]               # noqa: F821
+            in_(pins, 4).side(1)           # noqa: F821
+            nop().side(0)[7]               # noqa: F821
+
+        data, strobe = Pin(data_gpio), Pin(strobe_gpio)
+        self.sm_push = rp2.StateMachine(sm_push, push_prog, freq=freq, out_base=data, sideset_base=strobe,
+                                        in_base=Pin(flag_gpio + 4))
+        self.sm_pop = rp2.StateMachine(sm_pop, pop_prog, freq=freq, sideset_base=strobe, in_base=Pin(flag_gpio))
+        self.sm_push.active(1)
+
+    def push_words(self, words):
+        self.sm_pop.active(0)
+        self.sm_push.active(1)
+        for w in words:
+            self.sm_push.put(w << 16)
+
+    def pop_word(self):
+        if not self.sm_pop.active():
+            while self.sm_push.tx_fifo():
+                pass
+            self.sm_push.active(0)
+            self.sm_pop.active(1)
+        return self.sm_pop.get() & 0xFFFF

@@ -49,7 +49,7 @@ class Host:
         self.lock = dut._host_lock
 
     def _set(self, cs, sck, mosi):
-        self.dut.ui_in.value = cs | sck << 1 | mosi << 2
+        self.dut.ui_in.value = cs | sck << 1 | mosi << 2 | getattr(self.dut, "_fp", 0) << 3
 
     def _miso(self):
         return (int(self.dut.uo_out.value) >> 7) & 1
@@ -667,7 +667,7 @@ async def test_i2c_100khz_timing(dut):
         assert lo * 16.67 >= 4700, f"SCL low {lo} cycles is under the 4.7 us minimum"
 
 
-CFG_CRCPOLY, CFG_CRCSRC = 5, 6
+CFG_CRCPOLY, CFG_CRCSRC, CFG_CRCPOLYLO = 5, 6, 8
 
 
 def crc_reference(data, width, poly, init, refin, refout, xorout):
@@ -1695,3 +1695,450 @@ async def test_computed_jump_and_wrap(dut):
     await host.run()
     assert await host.pop(timeout=3000) == 0, "out pc skipped to target, x is still 0"
     assert await host.pop(timeout=3000) == 0x33, "mov pc went to t2 (x=3), then the wrap repeats in x, 4"
+
+
+# ---------------------------------------------------------------- CRC-32 and 10BASE-T frames with FCS
+
+import zlib  # noqa: E402
+
+ETH_POLY = 0x04C11DB7
+CRCSRC_OUT, CRCSRC_IN, CRC32, CRC_APPEND, CRC_APPEND_INV = 1, 2, 1 << 2, 1 << 3, 1 << 4
+
+
+def eth_fcs(data):
+    return zlib.crc32(bytes(data)).to_bytes(4, "little")
+
+
+def crc32_register(data):
+    """The hardware register after the given bytes, init all ones, LSB-first input, no output flip."""
+    return crc_reference(bytes(data), 32, ETH_POLY, 0xFFFFFFFF, True, False, 0)
+
+
+@cocotb.test()
+async def test_crc32_matches_zlib(dut):
+    """32-bit mode: the register halves give the Ethernet CRC of '123456789' and of random data."""
+    random.seed(32)
+    for data in (CHECK, bytes(random.randrange(256) for _ in range(23))):
+        host = await reset(dut)
+        prog = fw("crc_bytes.pe")
+        await host.load(prog)
+        await host.cfg(CFG_SHIFTCTRL, shiftctrl(out_right=1, in_right=1))
+        await host.cfg(CFG_CRCPOLY, ETH_POLY >> 16)
+        await host.cfg(CFG_CRCPOLYLO, ETH_POLY & 0xFFFF)
+        await host.cfg(CFG_CRCSRC, CRCSRC_IN | CRC32)
+        await host.cfg(CFG_EXECCTRL, prog.execctrl())
+        await host.restart()
+        await host.run()
+        await host.push(0xFFFF)
+        for b in data:
+            await host.push(b)
+        await host.push(0x100)
+        reg = (await host.pop()) << 16 | await host.pop()
+        assert reg == crc32_register(data), f"register {reg:#010x}"
+        assert reflect(reg, 32) ^ 0xFFFFFFFF == zlib.crc32(data), "reflected and inverted = zlib.crc32"
+
+
+async def eth_tx_setup(host, lane=0, diff=True):
+    prog = fw("ethernet_tx.pe")
+    await host.load(prog, lane=lane)
+    await host.cfg(CFG_CLKDIV, 1, lane=lane)
+    await host.cfg(CFG_PINCTRL, pinctrl(out_base=0, set_base=0), lane=lane)
+    n = 2 if diff else 1
+    await host.cfg(CFG_PINCTRL2, n | n << 4, lane=lane)
+    await host.cfg(CFG_SHIFTCTRL, shiftctrl(out_right=1, autopull=1, pull_th=16), lane=lane)
+    await host.cfg(CFG_CRCPOLY, ETH_POLY >> 16, lane=lane)
+    await host.cfg(CFG_CRCPOLYLO, ETH_POLY & 0xFFFF, lane=lane)
+    await host.cfg(CFG_CRCSRC, CRCSRC_OUT | CRC32 | CRC_APPEND | CRC_APPEND_INV | 32 << 5, lane=lane)
+    await host.cfg(CFG_LINECTRL, lc_manchester(half=3, diff=diff), lane=lane)
+    await host.cfg(CFG_EXECCTRL, prog.execctrl(), lane=lane)
+
+
+async def eth_tx_send(host, payload, lane=0):
+    assert len(payload) % 2 == 0
+    words = [payload[i] | payload[i + 1] << 8 for i in range(0, len(payload), 2)]
+    await host.halt(lane)
+    await host.restart(lane)
+    for w in words[:8]:
+        await host.push(w, lane=lane)
+    await host.run(lane)
+    for w in words[8:]:
+        await host.push(w, lane=lane)
+
+
+@cocotb.test()
+async def test_ethernet_tx_appends_fcs(dut):
+    """Preamble, SFD, data and the on-chip FCS go out as one unbroken Manchester stream, 6 clocks per bit."""
+    host = Host(dut, half=4)
+    await reset(dut)
+    await eth_tx_setup(host)
+    random.seed(46)
+    payload = [random.randrange(256) for _ in range(14)]
+    want = manchester_halves(ETH_PREAMBLE + payload + list(eth_fcs(payload)))
+
+    async def capture():
+        while not (int(dut.uio_oe.value) & 1):
+            await ClockCycles(dut.clk, 1)
+        while pin(dut, 0) == 0:
+            await ClockCycles(dut.clk, 1)
+        trace = []
+        for _ in range(len(want) * 3 + 24):
+            trace.append((pin(dut, 0), pin(dut, 1)))
+            await ClockCycles(dut.clk, 1)
+        return trace
+
+    cap = cocotb.start_soon(capture())
+    await eth_tx_send(host, payload)
+    trace = await cap
+    got = [0] + [trace[(k - 1) * 3 + 1][0] for k in range(1, len(want))]
+    diff = next((i for i in range(len(want)) if got[i] != want[i]), None)
+    assert diff is None, f"first wrong half-bit {diff} (byte {diff // 16 if diff else 0} of {len(want) // 16})"
+    for t in range(1, (len(want) - 1) * 3):
+        if trace[t][0] != trace[t - 1][0]:
+            assert t % 3 == 0, f"edge off the half-bit grid at clock {t}"
+    bad = [t for t, (p, n) in enumerate(trace[: (len(want) - 1) * 3]) if n != 1 - p]
+    assert not bad, f"TD- is not the complement at clock {bad[0]}"
+
+
+async def eth_rx_setup(host, lane=0):
+    prog = fw("ethernet_rx.pe")
+    await host.load(prog, lane=lane)
+    await host.cfg(CFG_CLKDIV, 1, lane=lane)
+    await host.cfg(CFG_PINCTRL, pinctrl(in_base=0), lane=lane)
+    await host.cfg(CFG_SHIFTCTRL, shiftctrl(in_right=1, autopush=1, push_th=8), lane=lane)
+    await host.cfg(CFG_CRCPOLY, ETH_POLY >> 16, lane=lane)
+    await host.cfg(CFG_CRCPOLYLO, ETH_POLY & 0xFFFF, lane=lane)
+    await host.cfg(CFG_CRCSRC, CRCSRC_IN | CRC32, lane=lane)
+    await host.cfg(CFG_LINECTRL, lc_manchester(hold=5), lane=lane)
+    await host.cfg(CFG_EXECCTRL, prog.execctrl(), lane=lane)
+    await host.restart(lane)
+    await host.run(lane)
+
+
+async def eth_receive(host, lane=0):
+    got = []
+    while True:
+        w = await host.pop(timeout=5000, lane=lane)
+        if w == 0xFFFF:
+            break
+        got.append(w >> 8)
+    residue = (await host.pop(timeout=5000, lane=lane)) << 16 | await host.pop(timeout=5000, lane=lane)
+    return got, residue
+
+
+@cocotb.test()
+async def test_ethernet_rx_checks_fcs(dut):
+    """The receiver finds the SFD, returns the frame and the CRC residue: 0xC704DD7B for a good FCS."""
+    good_residue = crc32_register(b"\x00" + eth_fcs(b"\x00"))
+    assert good_residue == 0xC704DD7B
+    host = Host(dut, half=4)
+    await reset(dut)
+    set_in(dut, 1, 0)
+    await eth_rx_setup(host)
+    random.seed(47)
+    for corrupt in (False, True):
+        payload = [random.randrange(256) for _ in range(6)]
+        fcs = list(eth_fcs(payload))
+        if corrupt:
+            fcs[1] ^= 0x10
+        rx = cocotb.start_soon(eth_receive(host))
+        await man_drive(dut, ETH_PREAMBLE + payload + fcs, 100.0)
+        got, residue = await rx
+        assert got == payload + fcs, f"frame bytes {[hex(b) for b in got]}"
+        if corrupt:
+            assert residue != good_residue, "a corrupted FCS must not give the good residue"
+        else:
+            assert residue == good_residue, f"residue {residue:#010x}"
+        await ClockCycles(dut.clk, 40)
+
+
+@cocotb.test()
+async def test_ethernet_loopback_with_fcs(dut):
+    """Lane 0 sends frames with the hardware FCS, lane 1 receives them and finds the FCS good."""
+    host = Host(dut, half=4)
+    await reset(dut)
+
+    async def wire():
+        while True:
+            await RisingEdge(dut.clk)
+            oe, out = int(dut.uio_oe.value), int(dut.uio_out.value)
+            set_in(dut, 1, (out & 1) if oe & 1 else 0)
+
+    cocotb.start_soon(wire())
+    await eth_tx_setup(host, lane=0, diff=False)
+    await eth_rx_setup(host, lane=1)
+    for payload in ([0x01, 0x02, 0x03, 0x04], [0xFF] * 4, [0x00] * 4):
+        rx = cocotb.start_soon(eth_receive(host, lane=1))
+        await eth_tx_send(host, payload, lane=0)
+        got, residue = await rx
+        assert got == payload + list(eth_fcs(payload)), f"got {[hex(b) for b in got]}"
+        assert residue == 0xC704DD7B, f"residue {residue:#010x}"
+
+
+@cocotb.test()
+async def test_append_rearms_and_ends_loop(dut):
+    """Append on autopull: mov crc arms it, a jmp !osre right after the last chunk ends the loop, and mov crc re-arms it."""
+    src = """
+        mov crc, null
+        mov y, ~null
+    l1:
+        jmp y-- b1
+    b1:
+        out null, 8
+        jmp !osre l1
+        mov isr, ~y
+        push block
+        mov crc, null
+        mov y, ~null
+    l2:
+        jmp y-- b2
+    b2:
+        out null, 8
+        jmp !osre l2
+        mov isr, ~y
+        push block
+    park:
+        jmp park
+    """
+    host = await reset(dut)
+    prog = assemble(src)
+    await host.load(prog)
+    await host.cfg(CFG_SHIFTCTRL, shiftctrl(autopull=1, pull_th=8))
+    await host.cfg(CFG_CRCSRC, CRC_APPEND | 16 << 5)
+    await host.cfg(CFG_EXECCTRL, prog.execctrl())
+    await host.restart()
+    await host.run()
+    assert await host.pop(timeout=3000) == 2, "first append: two 8-bit chunks"
+    assert await host.pop(timeout=3000) == 2, "after mov crc the append runs again"
+
+
+@cocotb.test()
+async def test_ethernet_link_pulses(dut):
+    """Idle TX: no frame starts without data, and TD+ carries a 6-clock (100 ns) link pulse at a fixed period."""
+    src = open(os.path.join(FW, "ethernet_tx.pe")).read()
+    assert "    set x, 6\n" in src
+    period_real = 1 + 7 * (1 + 2 * 65536) + 7 + 8
+    assert 8e-3 < period_real / 60e6 < 24e-3, "the shipped firmware pulses every 8 to 24 ms"
+    prog = assemble(src.replace("    set x, 6\n", "    set x, 0\n"))
+    host = Host(dut, half=4)
+    await reset(dut)
+    await host.load(prog)
+    await host.cfg(CFG_CLKDIV, 1)
+    await host.cfg(CFG_PINCTRL, pinctrl(out_base=0, set_base=0))
+    await host.cfg(CFG_PINCTRL2, 2 | 2 << 4)
+    await host.cfg(CFG_SHIFTCTRL, shiftctrl(out_right=1, autopull=1, pull_th=16))
+    await host.cfg(CFG_CRCSRC, CRCSRC_OUT | CRC32 | CRC_APPEND | CRC_APPEND_INV | 32 << 5)
+    await host.cfg(CFG_LINECTRL, lc_manchester(half=3, diff=True))
+    await host.cfg(CFG_EXECCTRL, prog.execctrl())
+    await host.restart()
+    await host.run()
+    rises, width, t = [], None, 0
+    prev = pin(dut, 0)
+    start = None
+    while len(rises) < 3:
+        await ClockCycles(dut.clk, 1)
+        t += 1
+        v = pin(dut, 0)
+        if v and not prev:
+            rises.append(t)
+            start = t
+            assert pin(dut, 1) == 0, "TD- stays low during a link pulse"
+        if prev and not v:
+            w = t - start
+            assert width in (None, w)
+            width = w
+        prev = v
+        assert t < 600000, "no link pulses"
+    assert width == 6, f"pulse width {width} clocks"
+    assert rises[2] - rises[1] == rises[1] - rises[0] == 2 * 65536 + 11, f"period {rises[1] - rises[0]}"
+
+
+@cocotb.test()
+async def test_ethernet_rx_ignores_link_pulse(dut):
+    """A link pulse before a frame (stray edges, then idle) must not cut the next frame short."""
+    host = Host(dut, half=4)
+    await reset(dut)
+    set_in(dut, 1, 0)
+    await eth_rx_setup(host)
+    random.seed(48)
+    payload = [random.randrange(256) for _ in range(6)]
+    for _ in range(2):
+        set_in(dut, 1, 1)
+        await Timer(100, unit="ns")
+        set_in(dut, 1, 0)
+        await Timer(3000, unit="ns")
+    rx = cocotb.start_soon(eth_receive(host))
+    await man_drive(dut, ETH_PREAMBLE + payload + list(eth_fcs(payload)), 100.0)
+    got, residue = await rx
+    assert got == payload + list(eth_fcs(payload)), f"frame bytes {[hex(b) for b in got]}"
+    assert residue == 0xC704DD7B, f"residue {residue:#010x}"
+
+
+# ---------------------------------------------------------------- fast parallel port (ui_in[7:3], uo_out[4:0])
+
+FP_POP = 4
+FP_ON = 8
+
+
+class FastPort:
+    """Host side of the fast port, timed like the RP2350 PIO program: 4 clocks per step."""
+
+    def __init__(self, dut, step=4):
+        self.dut = dut
+        self.step = step
+        self.strobe = 0
+        dut._fp = 0
+
+    def _drive(self, nib):
+        self.dut._fp = nib | self.strobe << 4
+        self.dut.ui_in.value = (int(self.dut.ui_in.value) & 7) | self.dut._fp << 3
+
+    def _flag(self):
+        return (int(self.dut.uo_out.value) >> 4) & 1
+
+    async def push(self, w):
+        while self._flag():
+            await ClockCycles(self.dut.clk, 1)
+        for k in (3, 2, 1, 0):
+            self._drive((w >> (4 * k)) & 15)
+            await ClockCycles(self.dut.clk, self.step)
+            self.strobe ^= 1
+            self._drive((w >> (4 * k)) & 15)
+            await ClockCycles(self.dut.clk, self.step)
+        await ClockCycles(self.dut.clk, 2 * self.step)
+
+    async def pop(self, timeout=100000):
+        n = 0
+        while self._flag():
+            await ClockCycles(self.dut.clk, 1)
+            n += 1
+            assert n < timeout, "fast pop: FIFO stayed empty"
+        w = 0
+        for _ in range(4):
+            w = w << 4 | (int(self.dut.uo_out.value) & 15)
+            self.strobe ^= 1
+            self._drive(0)
+            await ClockCycles(self.dut.clk, 2 * self.step)
+        return w
+
+
+async def fast_mode(host, lane, pop):
+    await host.xfer([0x83, FP_ON | (FP_POP if pop else 0) | lane])
+
+
+ECHO = """
+.wrap_target
+    pull block
+    mov isr, osr
+    push block
+.wrap
+"""
+
+
+@cocotb.test()
+async def test_fastport_push_pop_with_backpressure(dut):
+    """Words pushed through the fast port stop at a full FIFO and resume, then pop back out in order."""
+    host = await reset(dut)
+    fp = FastPort(dut)
+    prog = assemble(ECHO)
+    await host.load(prog, lane=2)
+    await host.cfg(CFG_EXECCTRL, prog.execctrl(), lane=2)
+    await host.restart(2)
+    await fast_mode(host, 2, pop=False)
+    random.seed(99)
+    words = [random.randrange(1 << 16) for _ in range(14)]
+
+    async def pusher():
+        for w in words:
+            await fp.push(w)
+
+    task = cocotb.start_soon(pusher())
+    await ClockCycles(dut.clk, 1500)
+    assert not task.done(), "the lane is halted, so the pusher must be held off by the full flag"
+    assert (int(dut.uo_out.value) >> 4) & 1 == 1, "full flag set with 8 words in the TX FIFO"
+    await host.run(2)
+    await task
+    await ClockCycles(dut.clk, 50)
+    await fast_mode(host, 2, pop=True)
+    got = [await fp.pop() for _ in words]
+    assert got == words, f"first mismatch at {next(i for i in range(len(words)) if got[i] != words[i])}"
+    assert (int(dut.uo_out.value) >> 4) & 1 == 1, "empty flag after the last word"
+    pat = assemble("""
+        set pindirs, 31
+        set pins, 21
+    park:
+        jmp park
+    """)
+    await host.load(pat, lane=3)
+    await host.cfg(CFG_PINCTRL2, 5 << 4, lane=3)
+    await host.restart(3)
+    await host.run(3)
+    await ClockCycles(dut.clk, 20)
+    assert int(dut.uo_out.value) & 0x1F != 21, "fast port on: uo_out[4:0] is the port, not the GPIOs"
+    await host.xfer([0x83, 0])
+    await ClockCycles(dut.clk, 2)
+    assert int(dut.uo_out.value) & 0x1F == 21, "fast port off: uo_out mirrors the GPIOs again"
+
+
+@cocotb.test()
+async def test_ethernet_full_size_frame_over_fast_port(dut):
+    """A 64-byte frame streamed through the fast port goes out at line rate with no gap, FCS included."""
+    host = Host(dut, half=4)
+    await reset(dut)
+    fp = FastPort(dut)
+    await eth_tx_setup(host)
+    random.seed(64)
+    payload = [random.randrange(256) for _ in range(64)]
+    words = [payload[i] | payload[i + 1] << 8 for i in range(0, len(payload), 2)]
+    want = manchester_halves(ETH_PREAMBLE + payload + list(eth_fcs(payload)))
+
+    async def capture():
+        while pin(dut, 0) == 0:
+            await ClockCycles(dut.clk, 1)
+        trace = []
+        for _ in range(len(want) * 3 + 6):
+            trace.append(pin(dut, 0))
+            await ClockCycles(dut.clk, 1)
+        return trace
+
+    await host.halt(0)
+    await host.restart(0)
+    await fast_mode(host, 0, pop=False)
+    for w in words[:8]:
+        await fp.push(w)
+    cap = cocotb.start_soon(capture())
+    await host.run(0)
+    for w in words[8:]:
+        await fp.push(w)
+    trace = await cap
+    got = [0] + [trace[(k - 1) * 3 + 1] for k in range(1, len(want))]
+    diff = next((i for i in range(len(want)) if got[i] != want[i]), None)
+    assert diff is None, f"first wrong half-bit {diff} (byte {diff // 16 if diff else 0} of {len(want) // 16})"
+
+
+@cocotb.test()
+async def test_ethernet_full_size_frame_rx_over_fast_port(dut):
+    """A 64-byte frame received at 10 Mbit/s and drained through the fast port, FCS good."""
+    host = Host(dut, half=4)
+    await reset(dut)
+    set_in(dut, 1, 0)
+    fp = FastPort(dut)
+    await eth_rx_setup(host, lane=1)
+    await fast_mode(host, 1, pop=True)
+    random.seed(65)
+    payload = [random.randrange(256) for _ in range(64)]
+    frame = payload + list(eth_fcs(payload))
+
+    async def drain():
+        got = []
+        while True:
+            w = await fp.pop()
+            if w == 0xFFFF:
+                break
+            got.append(w >> 8)
+        return got, (await fp.pop()) << 16 | await fp.pop()
+
+    rx = cocotb.start_soon(drain())
+    await man_drive(dut, ETH_PREAMBLE + frame, 100.0)
+    got, residue = await rx
+    assert got == frame, f"{len(got)} bytes, first diff at {next((i for i in range(min(len(got), len(frame))) if got[i] != frame[i]), None)}"
+    assert residue == 0xC704DD7B, f"residue {residue:#010x}"

@@ -9,7 +9,7 @@ module pe_core (
     output wire [7:0] imem_addr,
     input wire [15:0] imem_rdata,
     input wire cfg_we,
-    input wire [2:0] cfg_addr,
+    input wire [3:0] cfg_addr,
     input wire [15:0] cfg_wdata,
     input wire txf_push,
     input wire [15:0] txf_wdata,
@@ -31,7 +31,8 @@ module pe_core (
   reg [15:0] shiftctrl;
   reg [15:0] pinctrl2;
   reg [15:0] crcpoly;
-  reg [1:0] crcsrc;
+  reg [15:0] crcpolylo;
+  reg [10:0] crcsrc;
   reg [14:0] linectrl;
 
   wire [2:0] out_base = pinctrl[2:0];
@@ -50,6 +51,11 @@ module pe_core (
   wire [3:0] out_cnt = pinctrl2[3:0];
   wire [3:0] set_cnt = pinctrl2[7:4];
   wire [2:0] jmp_pin = pinctrl2[10:8];
+  wire crc32 = crcsrc[2];
+  wire app_en = crcsrc[3];
+  wire app_inv = crcsrc[4];
+  wire [5:0] app_len = crcsrc[10:5];
+  wire [31:0] crcpoly32 = {crcpoly, crc32 ? crcpolylo : 16'd0};
   wire lc_nrzi = linectrl[0];
   wire lc_diff = linectrl[1];
   wire [1:0] lc_stuff = linectrl[3:2];
@@ -74,8 +80,11 @@ module pe_core (
   reg [15:0] osr;
   reg [4:0] isr_cnt;
   reg [4:0] osr_cnt;
-  reg [15:0] crc;
+  reg [31:0] crc;
   reg crc_pend;
+  reg app_used;
+  reg [5:0] app_rem;
+  reg [31:0] app_sr;
   reg [15:0] crc_pstream;
   reg [4:0] crc_pn;
   reg crc_plast;
@@ -168,20 +177,28 @@ module pe_core (
     end
   endfunction
 
-  function [15:0] crc_step;
-    input [15:0] c;
-    input [15:0] poly;
+  function [31:0] bitrev32;
+    input [31:0] v;
+    integer j;
+    begin
+      for (j = 0; j < 32; j = j + 1) bitrev32[j] = v[31 - j];
+    end
+  endfunction
+
+  function [31:0] crc_step;
+    input [31:0] c;
+    input [31:0] poly;
     input [15:0] stream;
     input [4:0] n;
     input last;
     integer k;
-    reg [15:0] t;
+    reg [31:0] t;
     reg en;
     begin
       t = c;
       for (k = 0; k < 16; k = k + 1) begin
         en = last ? ({1'b0, k[4:0]} >= 6'd16 - {1'b0, n}) : (k[4:0] < n);
-        if (en) t = {t[14:0], 1'b0} ^ ((t[15] ^ stream[15 - k]) ? poly : 16'd0);
+        if (en) t = {t[30:0], 1'b0} ^ ((t[31] ^ stream[15 - k]) ? poly : 32'd0);
       end
       crc_step = t;
     end
@@ -218,10 +235,18 @@ module pe_core (
   reg [15:0] osr_n;
   reg [4:0] isc_n;
   reg [4:0] osc_n;
-  reg [15:0] crc_n;
+  reg [31:0] crc_n;
   reg crc_pend_n;
   reg [15:0] crc_pstream_n;
-  wire [15:0] crc_fwd = crc_pend ? crc_step(crc, crcpoly, crc_pstream, crc_pn, crc_plast) : crc;
+  wire [31:0] crc_fwd = crc_pend ? crc_step(crc, crcpoly32, crc_pstream, crc_pn, crc_plast) : crc;
+  wire app_avail = app_en && (!app_used || app_rem != 6'd0);
+  wire [31:0] app_cur = app_used ? app_sr : (out_right ? bitrev32(app_inv ? ~crc : crc) : (app_inv ? ~crc : crc));
+  reg app_used_n;
+  reg [5:0] app_rem_n;
+  reg [31:0] app_sr_n;
+  reg app_take;
+  reg app_clear;
+  reg [5:0] app_left;
   reg crc_plast_n;
   reg [15:0] crc_src;
   reg crc_feed;
@@ -258,6 +283,12 @@ module pe_core (
     isc_n = isr_cnt;
     osc_n = osr_cnt;
     crc_n = crc_fwd;
+    app_used_n = app_used;
+    app_rem_n = app_rem;
+    app_sr_n = app_sr;
+    app_take = 1'b0;
+    app_clear = 1'b0;
+    app_left = 6'd0;
     crc_pend_n = 1'b0;
     crc_pstream_n = 16'd0;
     crc_plast_n = 1'b0;
@@ -326,7 +357,7 @@ module pe_core (
               else rx_run_n = (rx_run == 3'd0 || raw != rx_last) ? 3'd1 : rx_run + 3'd1;
               data = {15'd0, raw};
             end
-            crc_feed = (crcsrc == 2'd2);
+            crc_feed = (crcsrc[1:0] == 2'd2);
             crc_right = in_right;
             crc_src = coded ? {15'd0, raw} : src;
             crc_plast_n = ~in_right;
@@ -361,12 +392,19 @@ module pe_core (
             refill = autopull && (osr_cnt >= pull_th);
             if (coded && !lc_man && tx_stuff_due) begin
               raw = tx_stuff_bit;
-            end else if (refill && txf_empty) begin
+            end else if (refill && txf_empty && (!app_avail || crc_pend)) begin
               stall = 1'b1;
             end else begin
-              src = refill ? txf_rdata : osr;
-              txf_pop = refill;
-              crc_feed = (crcsrc == 2'd1);
+              app_take = refill && txf_empty;
+              src = refill ? (txf_empty ? (out_right ? app_cur[15:0] : app_cur[31:16]) : txf_rdata) : osr;
+              txf_pop = refill && !txf_empty;
+              crc_feed = (crcsrc[1:0] == 2'd1);
+              if (app_take) begin
+                app_used_n = 1'b1;
+                app_left = app_used ? app_rem : app_len;
+                app_rem_n = (app_left > {1'b0, pull_th}) ? app_left - {1'b0, pull_th} : 6'd0;
+                app_sr_n = out_right ? (app_cur >> pull_th) : (app_cur << pull_th);
+              end
               crc_right = out_right;
               crc_src = src;
               if (out_right) begin
@@ -431,11 +469,12 @@ module pe_core (
               3'd2: src = y;
               3'd3: src = isr;
               3'd4: src = osr;
-              3'd6: src = crc;
+              3'd6: src = (arg[4:3] == 2'd3) ? crc[15:0] : crc[31:16];
               3'd7: src = {14'd0, man_eof, stuff_err};
               default: src = 16'd0;
             endcase
             if (arg[2:0] == 3'd6 && crc_pend) stall = 1'b1;
+            if (arg[7:5] == 3'd7) app_clear = 1'b1;
             case (arg[4:3])
               2'd1: data = ~src;
               2'd2: data = bitrev(src);
@@ -449,7 +488,7 @@ module pe_core (
               3'd4: begin osr_n = data; osc_n = 5'd0; end
               3'd5: oe_n = wpins(pins_oe, out_base, out_cnt, data);
               3'd6: begin jump = 1'b1; jtarget = data[7:0]; end
-              3'd7: crc_n = data;
+              3'd7: crc_n = {data, crc32 ? data : 16'd0};
               default: ;
             endcase
           end
@@ -497,6 +536,11 @@ module pe_core (
           man_tcnt_n = man_tcnt;
           man_take = 1'b0;
           man_clear = 1'b0;
+          app_used_n = app_used;
+          app_rem_n = app_rem;
+          app_sr_n = app_sr;
+          app_take = 1'b0;
+          app_clear = 1'b0;
         end else begin
           if (crc_feed) begin
             crc_pend_n = 1'b1;
@@ -543,8 +587,9 @@ module pe_core (
   wire adv = (complete && !jump) || (run && primed && !ir_v);
   wire txf_empty_n = txf_empty ? !txf_push : (txf_one && txf_pop && !txf_push);
   wire stuff_due_n = (lc_stuff == 2'd1) ? (tx_run_n == 3'd6) : (lc_stuff == 2'd2) ? (tx_run_n == 3'd5) : 1'b0;
-  wire osre_n = (osc_n < pull_th) || (autopull && !txf_empty_n) || stuff_due_n;
-  wire osre_c = (osr_cnt < pull_th) || (autopull && !txf_empty) || tx_stuff_due;
+  wire app_avail_n = app_en && !app_clear && (!app_used_n || app_rem_n != 6'd0);
+  wire osre_n = (osc_n < pull_th) || (autopull && (!txf_empty_n || app_avail_n)) || stuff_due_n;
+  wire osre_c = (osr_cnt < pull_th) || (autopull && (!txf_empty || app_avail)) || tx_stuff_due;
   wire jpin = pins_in[jmp_pin];
   wire [7:0] fa_adv = succ({imem_rdata[15:13], imem_rdata[10:0]}, fpc, x_n == 16'd0, x_n != 16'd0, y_n == 16'd0, y_n != 16'd0, jpin, osre_n, x_n != y_n);
   wire [7:0] fa_hold = succ({ir[15:13], ir[10:0]}, pc, x == 16'd0, x != 16'd0, y == 16'd0, y != 16'd0, jpin, osre_c, x != y);
@@ -573,10 +618,11 @@ module pe_core (
         man_hc <= man_hold;
         man_idle <= 6'd0;
         man_seen <= 1'b1;
-      end else if (man_idle != 6'd63) begin
-        man_idle <= man_idle + 6'd1;
+        man_eof <= 1'b0;
+      end else begin
+        if (man_idle != 6'd63) man_idle <= man_idle + 6'd1;
+        if (lc_man && man_seen && man_idle > {man_hold, 1'b0}) man_eof <= 1'b1;
       end
-      if (lc_man && man_seen && man_idle > {man_hold, 1'b0}) man_eof <= 1'b1;
     end
   end
 
@@ -588,18 +634,20 @@ module pe_core (
       shiftctrl <= 16'h0003;
       pinctrl2 <= 16'd0;
       crcpoly <= 16'd0;
-      crcsrc <= 2'd0;
+      crcpolylo <= 16'd0;
+      crcsrc <= 11'd0;
       linectrl <= 15'd0;
     end else if (cfg_we) begin
       case (cfg_addr)
-        3'd0: clkdiv <= cfg_wdata;
-        3'd1: pinctrl <= cfg_wdata;
-        3'd2: execctrl <= cfg_wdata;
-        3'd3: shiftctrl <= cfg_wdata;
-        3'd4: pinctrl2 <= cfg_wdata;
-        3'd5: crcpoly <= cfg_wdata;
-        3'd6: crcsrc <= cfg_wdata[1:0];
-        3'd7: linectrl <= cfg_wdata[14:0];
+        4'd0: clkdiv <= cfg_wdata;
+        4'd1: pinctrl <= cfg_wdata;
+        4'd2: execctrl <= cfg_wdata;
+        4'd3: shiftctrl <= cfg_wdata;
+        4'd4: pinctrl2 <= cfg_wdata;
+        4'd5: crcpoly <= cfg_wdata;
+        4'd6: crcsrc <= cfg_wdata[10:0];
+        4'd7: linectrl <= cfg_wdata[14:0];
+        4'd8: crcpolylo <= cfg_wdata;
         default: ;
       endcase
     end
@@ -619,7 +667,10 @@ module pe_core (
       osr <= 16'd0;
       isr_cnt <= 5'd0;
       osr_cnt <= 5'd16;
-      crc <= 16'd0;
+      crc <= 32'd0;
+      app_used <= 1'b1;
+      app_rem <= 6'd0;
+      app_sr <= 32'd0;
       crc_pend <= 1'b0;
       crc_pstream <= 16'd0;
       crc_pn <= 5'd0;
@@ -654,6 +705,14 @@ module pe_core (
       isr_cnt <= isc_n;
       osr_cnt <= osc_n;
       crc <= crc_n;
+      if (app_clear) begin
+        app_used <= 1'b0;
+        app_rem <= 6'd0;
+      end else begin
+        app_used <= app_used_n;
+        app_rem <= app_rem_n;
+      end
+      app_sr <= app_sr_n;
       crc_pend <= crc_pend_n;
       crc_pstream <= crc_pstream_n;
       crc_pn <= nbits;

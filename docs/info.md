@@ -3,8 +3,8 @@
 A programmable protocol emulator. Instead of fixed UART/SPI/I2C blocks, the chip has four programmable "lanes" that run firmware to bit-bang protocols on 8 shared GPIO pins. The lanes run independently, so for example UART, SPI and I2C can all run at once.
 
 - **Lane core (x4):** runs programs of up to 256 16-bit instructions straight from an IHP SRAM macro. Instructions: `jmp`, `wait`, `in`, `out`, `push`/`pull`, `mov`, `set`, `nop`, with per-instruction delay and side-set, a clock divider, a shift-in and a shift-out register with autopush/autopull, and 8-deep TX/RX FIFOs.
-- **Host port:** an SPI target on `ui[0..2]`/`uo[7]` lets a host (the RP2350 on the demo board) load programs, write config registers, start/stop the core, and exchange data through the FIFOs.
-- **CRC unit:** a 16-bit CRC register with a programmable polynomial that updates as bits shift through `in` or `out`, so firmware can generate or check CAN, USB and other CRCs at wire speed.
+- **Host port:** an SPI target on `ui[0..2]`/`uo[7]` lets a host (the RP2350 on the demo board) load programs, write config registers, start/stop the core, and exchange data through the FIFOs. A fast 4-bit parallel port on `ui[7:3]`/`uo[4:0]` streams FIFO data at over 10x the SPI rate for fast protocols such as 10BASE-T.
+- **CRC unit:** a 32-bit CRC register with a programmable polynomial that updates as bits shift through `in` or `out`, so firmware can generate or check CAN, USB, Ethernet and other CRCs at wire speed. It can append the CRC to the outgoing data by itself when the TX FIFO runs dry.
 - **Line coder:** NRZI, USB and CAN bit stuffing/destuffing, Manchester encode/decode with clock recovery, and differential output on the pin path, so the same lane can speak line-coded protocols.
 - **Program SRAM:** one IHP 256x16 SRAM macro per lane. Several programs can be loaded at once and started by address (`33 addr`), so the chip can switch protocols without reloading.
 
@@ -25,13 +25,15 @@ Included firmware:
 | `uart_tx.pe` | UART TX, 8N1 | 8 ticks per bit |
 | `spi_mode0.pe` | SPI controller, mode 0 | 3 instructions, autopull/autopush |
 | `i2c_controller.pe` | I2C controller | Open-drain on GPIO0/1, clock stretching, start/stop/write/read commands through a jump table |
-| `crc_bytes.pe` | CRC over a byte stream | Uses the CRC unit; any polynomial up to 16 bits |
+| `crc_bytes.pe` | CRC over a byte stream | Uses the CRC unit; any polynomial up to 32 bits |
 | `usb_ls_tx.pe` | Low-speed USB packet transmitter | SYNC, PID, data, on-chip CRC16, NRZI, bit stuffing, differential D-/D+, EOP; every bit exactly 40 clocks at 60 MHz |
 | `usb_ls_rx.pe` | Low-speed USB packet receiver | NRZI decode, destuffing, SE0/EOP detection, CRC16 residue check |
 | `usb_ls_tx_48mhz.pe`, `usb_ls_rx_48mhz.pe` | Low-speed USB at a 48 MHz clock | 32 clocks per bit; 48 MHz is inside the guaranteed (slow-corner) 50 MHz |
 | `manchester_tx.pe` | 10BASE-T Manchester transmitter | 6 clocks per bit at 60 MHz, differential TD+/TD-, TP_IDL-style end of frame; 9 instructions |
+| `ethernet_tx.pe` | 10BASE-T transmitter | Normal link pulses every 15.3 ms while idle, preamble and SFD made on chip, FCS (CRC-32) appended by the CRC unit with no gap; 27 instructions |
+| `ethernet_rx.pe` | 10BASE-T frame receiver | Finds the SFD, returns the frame bytes and the CRC-32 residue for an on-chip FCS check; 20 instructions |
 | `manchester_rx.pe` | 10BASE-T Manchester receiver | Hardware clock recovery from every mid-bit edge, end-of-frame marker word 0xFFFF; tested at 10 Mbit/s ±1% against an unrelated clock; 6 instructions |
 
 ## External hardware
 
-A host to drive the SPI port (the demo board's RP2350). Whatever the protocol needs on the GPIO side: for example a USB-UART adapter for UART, an SPI device for the SPI controller, or an I2C device plus pull-up resistors (for example 4.7 kOhm to 3.3 V) on GPIO0/GPIO1 for I2C. For low-speed USB: D- on GPIO0 and D+ on GPIO1 through a USB level-shifting transceiver or series resistors, with the 1.5 kOhm pull-up on D- (device side), and a crystal-accurate 60 MHz or 48 MHz clock. For 10BASE-T: an Ethernet magnetics module (pulse transformer) with a small driver for TD+/TD- on GPIO0/GPIO1, and a comparator or line receiver from RD+/RD- to a free GPIO (for example GPIO2 with in_base = 2) for receive. The 32-bit FCS is computed by the host (the on-chip CRC is 16 bits).
+A host to drive the SPI port (the demo board's RP2350). Whatever the protocol needs on the GPIO side: for example a USB-UART adapter for UART, an SPI device for the SPI controller, or an I2C device plus pull-up resistors (for example 4.7 kOhm to 3.3 V) on GPIO0/GPIO1 for I2C. For low-speed USB: D- on GPIO0 and D+ on GPIO1 through a USB level-shifting transceiver or series resistors, with the 1.5 kOhm pull-up on D- (device side), and a crystal-accurate 60 MHz or 48 MHz clock. For 10BASE-T: an Ethernet magnetics module (pulse transformer) with a small driver for TD+/TD- on GPIO0/GPIO1, and a comparator or line receiver from RD+/RD- to a free GPIO (for example GPIO2 with in_base = 2) for receive. The FCS is generated and checked on chip. Frames longer than about 16 bytes need the host to keep up with the line (one 16-bit word per 1.6 us), so they go through the fast port (`ui[7:3]`, `uo[4:0]`) driven by the RP2350's PIO; tested with 64-byte frames each way.

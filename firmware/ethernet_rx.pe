@@ -1,0 +1,30 @@
+; 10BASE-T frame receiver with the Ethernet FCS checked on chip.
+; Manchester decoding (LINECTRL = MAN | 5 << 10 at 60 MHz). SHIFTCTRL: in right, autopush at 8.
+; CRCPOLY = 0x04C1, CRCPOLYLO = 0x1DB7, CRCSRC = in | crc32.
+; Skips the preamble up to the two 1s that end the SFD, then pushes every frame byte (FCS
+; included) in bits 15:8. At the end of the frame it pushes 0xFFFF, then the CRC residue
+; (high, low): 0xC704, 0xDD7B means the FCS is good.
+.wrap_target
+    set coder, 2
+hunt:
+    mov isr, null
+    in pins, 1
+    mov x, isr
+    jmp !x hunt
+    mov isr, null
+    in pins, 1
+    mov x, isr
+    jmp !x hunt
+    mov crc, ~null
+    mov isr, null
+data:
+    in pins, 1
+    mov x, status
+    jmp !x data
+    mov isr, ~null
+    push block
+    mov isr, crc
+    push block
+    mov isr, crclo
+    push block
+.wrap

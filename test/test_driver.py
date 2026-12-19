@@ -127,3 +127,70 @@ async def test_driver_load_verify_and_errors(dut):
     errors, empty = await run()
     assert len(errors) == 2, errors
     assert empty is None
+
+
+class SimFastPort:
+    """Stands in for FastPortPio: same push_words / pop_word interface, PIO timing from test.FastPort."""
+
+    def __init__(self, dut):
+        self.fp = T.FastPort(dut)
+        self.push_words = resume(self._push)
+        self.pop_word = resume(self.fp.pop)
+
+    async def _push(self, words):
+        for w in words:
+            await self.fp.push(w)
+
+
+@cocotb.test()
+async def test_driver_ethernet_full_frames_over_fast_port(dut):
+    """Ethernet10 with the fast port: a 64-byte frame out at line rate, a 64-byte frame in with its FCS checked."""
+    emu = await driver(dut)
+    T.set_in(dut, 4, 0)
+    fast = SimFastPort(dut)
+
+    @bridge
+    def setup():
+        return pe.Ethernet10(emu, IMAGES, tx_lane=0, rx_lane=1, td=0, rd=2, fast=fast)
+
+    eth = await setup()
+    random.seed(1500)
+    frame = [random.randrange(256) for _ in range(64)]
+    want = T.manchester_halves(T.ETH_PREAMBLE + frame + list(T.eth_fcs(frame)))
+
+    async def capture():
+        while T.pin(dut, 0) == 0:
+            await ClockCycles(dut.clk, 1)
+        trace = []
+        for _ in range(len(want) * 3):
+            trace.append(T.pin(dut, 0))
+            await ClockCycles(dut.clk, 1)
+        return trace
+
+    cap = cocotb.start_soon(capture())
+
+    @bridge
+    def send():
+        eth.send(frame)
+
+    await send()
+    trace = await cap
+    got = [0] + [trace[(k - 1) * 3 + 1] for k in range(1, len(want))]
+    assert got == want, f"first wrong half-bit {next(i for i in range(len(want)) if got[i] != want[i])}"
+
+    rx_frame = [random.randrange(256) for _ in range(64)]
+    full = rx_frame + list(T.eth_fcs(rx_frame))
+
+    @bridge
+    def receive():
+        return eth.receive()
+
+    rx = cocotb.start_soon(receive())
+    await ClockCycles(dut.clk, 200)
+    halves = T.manchester_halves(T.ETH_PREAMBLE + full)
+    for h in halves:
+        T.set_in(dut, 4, h << 2)
+        await T.Timer(50, unit="ns")
+    T.set_in(dut, 4, 0)
+    got_rx, ok = await rx
+    assert got_rx == full and ok, f"{len(got_rx)} bytes, fcs_ok={ok}"
