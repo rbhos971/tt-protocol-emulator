@@ -1,6 +1,7 @@
 ; Hardware CRC over a byte stream (CRCSRC = in).
 ; First word pushed: initial CRC value (left-aligned). Then one word per byte: low 8 bits = data.
-; A word with bit 8 set ends the stream: the firmware pushes the CRC register and parks.
+; A word with bit 8 set ends the stream: the firmware pushes the CRC register (high half, then
+; low half, which is 0 unless CRCSRC selects the 32-bit CRC) and parks.
 ; Shift in left for MSB-first CRCs (CAN, CCITT), right for LSB-first ones (USB). Shift out right.
     pull block
     mov crc, osr
@@ -10,6 +11,8 @@ loop:
     out y, 1
     jmp !y data
     mov isr, crc
+    push block
+    mov isr, crclo
     push block
 park:
     jmp park

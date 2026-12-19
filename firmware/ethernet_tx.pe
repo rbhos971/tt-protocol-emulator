@@ -1,0 +1,43 @@
+; 10BASE-T transmitter: link pulses while idle, frames with preamble and SFD made on chip and the
+; Ethernet FCS (CRC-32) generated and appended on chip.
+; Manchester line coding (LINECTRL = MAN | 3 << 5 | DIFF) at 60 MHz, clkdiv 1: 6 clocks per bit.
+; SHIFTCTRL: out right, autopull at 16 (or 8). CRCPOLY = 0x04C1, CRCPOLYLO = 0x1DB7,
+; CRCSRC = out | crc32 | append | invert | 32 << 5. Pins: TD+ on out_base = set_base, TD- next.
+; While the TX FIFO is empty the lane sends a 100 ns normal link pulse every 15.3 ms, so a link
+; partner sees the link as up. To send a frame the host halts the lane, pushes the first words
+; (low byte first, up to 8), runs it and keeps pushing; the frame starts at once. When the FIFO
+; runs dry the frame ends: autopull takes the FCS from the CRC unit, so it follows the data with
+; no gap, then TD+ is held high for 2.5 bits (TP_IDL) and the lane goes back to idle.
+    set pins, 0
+    set pindirs, 3
+    set coder, 0
+idle:
+    set x, 6
+outer:
+    mov y, ~null
+wait:
+    jmp !osre frame
+    jmp y-- wait
+    jmp x-- outer
+    set pins, 1 [5]
+    set pins, 0
+    jmp idle
+frame:
+    set y, 30
+pre:
+    mov osr, ~null
+    out pins, 1 [4]
+    mov osr, null
+    out pins, 1 [3]
+    jmp y-- pre
+    mov osr, ~null
+    out pins, 1 [5]
+    out pins, 1 [2]
+    out null, 15
+    mov crc, ~null [1]
+data:
+    out pins, 1 [4]
+    jmp !osre data
+    set pins, 1 [14]
+    set pins, 0
+    jmp idle

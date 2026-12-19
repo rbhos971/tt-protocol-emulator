@@ -1,4 +1,4 @@
-# Protocol emulator: v5.5 ISA and host interface
+# Protocol emulator: v5.8 ISA and host interface
 
 ## Overview
 
@@ -17,8 +17,10 @@ The core executes one instruction per tick. A tick is every `CLKDIV` clock cycle
 | `ui[0]` | Host SPI CS_n |
 | `ui[1]` | Host SPI SCK (mode 0, keep below clk/8) |
 | `ui[2]` | Host SPI MOSI |
+| `ui[6:3]` | Fast port nibble in (push mode) |
+| `ui[7]` | Fast port strobe: every toggle moves one nibble |
 | `uo[7]` | Host SPI MISO |
-| `uo[6:0]` | Mirror of GPIO outputs 6..0 (always driven) |
+| `uo[6:0]` | Mirror of GPIO outputs 6..0; while the fast port is on, `uo[3:0]` is its nibble out (pop mode) and `uo[4]` its flag |
 | `uio[7:0]` | GPIO 7..0: lane pins, direction set by the program |
 
 ## Instruction format
@@ -44,7 +46,7 @@ With `.side_set 0` that gives `jmp` a delay of 0-3, with `.side_set 1` one side 
 | 2 | `in src, bits` | `[7:5]` src, `[4:0]` bits | Shift bits from pins (at `in_base`), x, y, null, isr, osr into ISR. Autopush at `push_th`. |
 | 3 | `out dst, bits` | `[7:5]` dst, `[4:0]` bits | Shift bits out of OSR to pins (`out_base`, `out_count`), x, y, null, pindirs, pc. Autopull at `pull_th`. |
 | 4 | `push`/`pull [block|noblock]` | `[7]` pull, `[6]` block | Push ISR to RX FIFO and clear it, or pull TX FIFO into OSR. Non-blocking pull of an empty FIFO copies X. |
-| 5 | `mov dst, [op]src` | `[7:5]` dst, `[4:3]` op, `[2:0]` src | Copy with optional invert (`!`) or bit-reverse (`::`). dst: pins, x, y, isr, osr, pindirs, pc, crc. src: pins, x, y, isr, osr, null, crc, status (`[0]` stuff error, `[1]` Manchester end of frame). |
+| 5 | `mov dst, [op]src` | `[7:5]` dst, `[4:3]` op, `[2:0]` src | Copy with optional invert (`!`) or bit-reverse (`::`). dst: pins, x, y, isr, osr, pindirs, pc, crc. src: pins, x, y, isr, osr, null, crc (high half), crclo (low half of a 32-bit CRC, op `[4:3]` = 3), status (`[0]` stuff error, `[1]` Manchester end of frame). |
 | 6 | `set dst, imm` | `[7:5]` dst, `[4:0]` imm | Write a 5-bit value to pins (`set_base`, `set_count`), x, y, pindirs, or coder (reset the line coder: NRZI level = `imm[0]`, stuff counters cleared, `imm[1]` also clears the stuff error). |
 | 7 | `nop` | | Nothing (useful with side-set and delay). |
 
@@ -60,18 +62,21 @@ With `.side_set 0` that gives `jmp` a delay of 0-3, with `.side_set 1` one side 
 | 3 | SHIFTCTRL | `[0]` out shift right, `[1]` in shift right, `[2]` autopull, `[3]` autopush, `[8:4]` pull_th, `[13:9]` push_th (0 = 16) |
 | 4 | PINCTRL2 | `[3:0]` out_count, `[7:4]` set_count, `[10:8]` jmp_pin |
 | 5 | CRCPOLY | CRC polynomial, left-aligned (see below) |
-| 6 | CRCSRC | `[1:0]` which bits feed the CRC: 0 none, 1 bits shifted by `out`, 2 bits shifted by `in` |
+| 6 | CRCSRC | `[1:0]` which bits feed the CRC: 0 none, 1 bits shifted by `out`, 2 bits shifted by `in`; `[2]` 32-bit CRC; `[3]` append the CRC on autopull; `[4]` invert the appended CRC; `[10:5]` appended length in bits |
+| 8 | CRCPOLYLO | Low 16 bits of a 32-bit CRC polynomial (with CRCSRC `[2]`) |
 | 7 | LINECTRL | `[0]` NRZI, `[1]` differential output, `[3:2]` bit stuffing: 0 off, 1 USB, 2 CAN, `[4]` Manchester, `[9:5]` Manchester TX half-bit length in ticks, `[14:10]` Manchester RX holdoff in clocks |
 
 Pin groups wrap around modulo 8.
 
 ## CRC unit
 
-The lane has a 16-bit CRC register that updates as bits pass through the shift registers, so protocols can check or append a CRC with no help from the host. Every bit that `out` (CRCSRC = 1) or `in` (CRCSRC = 2) shifts updates it, in wire order: for a left shift the most significant of the shifted bits goes first, for a right shift the least significant. Up to 16 bits are handled per instruction.
+The lane has a 32-bit CRC register that updates as bits pass through the shift registers, so protocols can check or append a CRC with no help from the host. Every bit that `out` (CRCSRC = 1) or `in` (CRCSRC = 2) shifts updates it, in wire order: for a left shift the most significant of the shifted bits goes first, for a right shift the least significant. The CRC takes up to 8 bits per instruction (an `in` or `out` of more bits updates it with the first 8 in wire order); protocols feed it 1 or 8 bits at a time. This keeps the CRC logic small enough for 60 MHz with a 32-bit register.
 
-Each bit `b` does `fb = crc[15] ^ b; crc = (crc << 1) ^ (fb ? CRCPOLY : 0)`. A CRC of width `w` is kept left-aligned: write `poly << (16 - w)` to CRCPOLY and `init << (16 - w)` to the CRC register, and read the result from its top `w` bits. Set the CRC with `mov crc, src`, read it with `mov dst, crc`. The CRC update runs one clock after the shift that feeds it (so the long CRC logic never shares a clock cycle with the SRAM read); a `mov dst, crc` in the very next cycle waits one extra cycle for it. Reflected output and a final XOR (as in USB) are one `mov` with `::` or `~`.
+Each bit `b` does `fb = crc[31] ^ b; crc = (crc << 1) ^ (fb ? POLY : 0)`, where POLY is `{CRCPOLY, CRCPOLYLO}` in 32-bit mode (CRCSRC `[2]`) and `{CRCPOLY, 0}` otherwise. So a CRC of up to 16 bits works exactly as on a 16-bit unit: write `poly << (16 - w)` to CRCPOLY and `init << (16 - w)` with `mov crc, src`, and read the result from the top `w` bits of `mov dst, crc`. In 32-bit mode, `mov crc, src` writes `src` to both halves (0 or all ones, the usual initial values), `mov dst, crc` reads the high half and `mov dst, crclo` the low half. The CRC update runs one clock after the shift that feeds it, so the long CRC logic never shares a clock cycle with the fetch; a read in the very next cycle waits one cycle for it. Reflected output and a final XOR (as in USB) are one `mov` with `::` or `~`.
 
-Tested against the standard check values: CRC-16/CCITT-FALSE, CRC-15/CAN, CRC-5/USB and CRC-16/USB.
+**Append on autopull** (CRCSRC `[3]`). When autopull needs a word and the TX FIFO is empty, it takes the next chunk of the CRC instead of stalling, so the CRC follows the data on the wire with no gap and no instructions: the frame ends when the host stops pushing. The appended value is the CRC (inverted if CRCSRC `[4]`), sent highest coefficient first, so bit-reversed for a right shift; `[10:5]` bits go out in chunks of the autopull threshold. `jmp !osre` counts the chunks still to append, so the usual `out ...; jmp !osre` loop sends them. The append happens once per arming: `mov crc, src` (the CRC reset at the start of a frame) arms it, and a restart leaves it disarmed. For Ethernet: CRCSRC = out | 32-bit | append | invert | 32 << 5.
+
+Tested against zlib's CRC-32 and the standard check values: CRC-16/CCITT-FALSE, CRC-15/CAN, CRC-5/USB and CRC-16/USB.
 
 ## Line coder
 
@@ -85,8 +90,8 @@ When LINECTRL is non-zero, every 1-bit `out pins, 1` and `in pins, 1` goes throu
 Reset the coder at the start of each packet with `set coder, v`.
 
 - **Manchester (IEEE 802.3 convention: 1 = low then high, 0 = high then low).** On transmit, `out pins, 1` drives the first half (the inverted bit) and starts a timer; after LINECTRL `[9:5]` ticks the coder drives the second half by itself while the program goes on. So one `out pins, 1 [n]` per bit is enough, and for 10BASE-T at 60 MHz (clkdiv 1) that is 6 ticks per bit with a half of 3. With differential output on, the next pin gets the complement (TD+/TD-).
-  On receive, a hardware decoder watches the `in_base` pin. The mid-bit edge gives the bit (rising = 1, falling = 0); after each edge the decoder ignores the line for LINECTRL `[14:10]` clocks, so the edges between equal bits are skipped. Set the holdoff to about 3/4 of a bit (5 clocks for 10 Mbit/s at 60 MHz). The clock is recovered from every bit, so there is no drift limit on the frame length. `in pins, 1` waits for the next decoded bit. When the line stops toggling for more than twice the holdoff after a frame, the end-of-frame flag (`mov dst, status` bit 1) is set and `in` stops waiting. `set coder, n` clears the decoder for the next frame.
-  `manchester_tx.pe` and `manchester_rx.pe` are the 10BASE-T physical layer. Preamble/SFD are just bytes pushed by the host, and the receiver hands every bit through, so the host finds the SFD. The CRC unit is 16 bits, so the 32-bit Ethernet FCS is computed by the host.
+  On receive, a hardware decoder watches the `in_base` pin. The mid-bit edge gives the bit (rising = 1, falling = 0); after each edge the decoder ignores the line for LINECTRL `[14:10]` clocks, so the edges between equal bits are skipped. Set the holdoff to about 3/4 of a bit (5 clocks for 10 Mbit/s at 60 MHz). The clock is recovered from every bit, so there is no drift limit on the frame length. `in pins, 1` waits for the next decoded bit. When the line stops toggling for more than twice the holdoff after a frame, the end-of-frame flag (`mov dst, status` bit 1) is set and `in` stops waiting; the next edge clears it again, so stray edges such as a link pulse between frames cannot end the next frame early. `set coder, n` clears the decoder for the next frame.
+  `manchester_tx.pe` and `manchester_rx.pe` move raw Manchester bits. `ethernet_tx.pe` and `ethernet_rx.pe` handle whole 10BASE-T frames: the transmitter sends normal link pulses while idle, makes the preamble and SFD itself and appends the FCS from the CRC unit; the receiver skips the preamble, finds the SFD and returns the CRC residue (0xC704DD7B for a good FCS).
 
 ## Host SPI commands
 
@@ -104,6 +109,16 @@ One command per CS_n frame, MSB first. Read data always comes back in bytes 3 an
 | `70 addr hi lo` | Write SRAM word (core halted) |
 | `71 addr xx HI LO` | Read SRAM word (core halted) |
 | `80 mask` / `81 mask` / `82 mask` | Run / halt / restart every lane whose bit is set in `mask`, in the same clock cycle |
+| `83 m` | Fast port: `m[3]` on, `m[2]` direction (0 push into the TX FIFO, 1 pop from the RX FIFO), `m[1:0]` lane. `83 00` turns it off |
+
+## Fast port
+
+The SPI port tops out at clk/8, about 3 us per 16-bit word, which is too slow to feed 10BASE-T (one word per 1.6 us) beyond what the 8-word FIFOs hold. The fast port moves FIFO words 4 bits at a time on spare pins, one direction at a time, for the lane picked with `83`. Every toggle of `ui[7]` moves one nibble, most significant first, and the fourth toggle completes the word. The pins go through a 2-flop synchronizer, so the host keeps each strobe level for at least 3 clocks, sets the nibble at least 1 clock before a toggle and holds it at least 1 clock after.
+
+- **Push:** the host drives the nibble on `ui[6:3]`. `uo[4]` is the lane's TX FIFO full flag: check it before each word, and wait about 8 clocks after a word before checking again.
+- **Pop:** `uo[3:0]` shows the next nibble of the RX FIFO head and `uo[4]` is the RX FIFO empty flag. Check it before each word, read a nibble, toggle, and wait about 8 clocks for the next nibble.
+
+`host/protoemu.py` has the RP2350 PIO programs (`FastPortPio`): at a 50 MHz PIO clock a word takes about 0.7 us, so full-size Ethernet frames stream in both directions (one at a time). The tests drive the port with the same timing.
 
 ## Assembler
 

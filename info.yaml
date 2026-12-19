@@ -3,7 +3,7 @@ project:
   title:        "Programmable Protocol Emulator"      # Project title
   author:       "Rohan Bhosale"      # Your name
   discord:      ""      # Your discord username, for communication and automatically assigning you a Tapeout role (optional)
-  description:  "Programmable bit-bang protocol emulator (v5.5: four lanes, guaranteed 60 MHz, CRC, NRZI/bit-stuffing/Manchester; UART/SPI/I2C, low-speed USB and 10BASE-T firmware, host driver)"      # One line description of what your project does
+  description:  "Programmable bit-bang protocol emulator (v5.9: four lanes, guaranteed 60 MHz, CRC-32, NRZI/bit-stuffing/Manchester, fast host port; UART/SPI/I2C, low-speed USB and 10BASE-T firmware)"      # One line description of what your project does
   language:     "Verilog" # other examples include SystemVerilog, Amaranth, VHDL, etc
   clock_hz:     60000000       # Clock frequency in Hz (or 0 if not applicable)
 
@@ -21,6 +21,7 @@ project:
     - "host_if.v"
     - "pe_core.v"
     - "fifo.v"
+    - "fastport.v"
     - "sram_bb.v"
 
 # The pinout of your project. Leave unused pins blank. DO NOT delete or add any pins.
@@ -30,18 +31,18 @@ pinout:
   ui[0]: "HOST_CS_N"
   ui[1]: "HOST_SCK"
   ui[2]: "HOST_MOSI"
-  ui[3]: ""
-  ui[4]: ""
-  ui[5]: ""
-  ui[6]: ""
-  ui[7]: ""
+  ui[3]: "FAST_D0"
+  ui[4]: "FAST_D1"
+  ui[5]: "FAST_D2"
+  ui[6]: "FAST_D3"
+  ui[7]: "FAST_STROBE"
 
   # Outputs
-  uo[0]: "GPIO0_MIRROR"
-  uo[1]: "GPIO1_MIRROR"
-  uo[2]: "GPIO2_MIRROR"
-  uo[3]: "GPIO3_MIRROR"
-  uo[4]: "GPIO4_MIRROR"
+  uo[0]: "GPIO0_MIRROR / FAST_Q0"
+  uo[1]: "GPIO1_MIRROR / FAST_Q1"
+  uo[2]: "GPIO2_MIRROR / FAST_Q2"
+  uo[3]: "GPIO3_MIRROR / FAST_Q3"
+  uo[4]: "GPIO4_MIRROR / FAST_FLAG"
   uo[5]: "GPIO5_MIRROR"
   uo[6]: "GPIO6_MIRROR"
   uo[7]: "HOST_MISO"

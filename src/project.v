@@ -21,7 +21,15 @@ module tt_um_rbhos971_protoemu (
   wire [7:0] start_pc;
   wire [1:0] hlane;
   wire cfg_we;
-  wire [2:0] cfg_addr;
+  wire [3:0] cfg_addr;
+  wire fp_we;
+  wire [3:0] fp_cfg;
+  wire fp_push;
+  wire [15:0] fp_wdata;
+  wire fp_pop;
+  wire [1:0] fp_lane;
+  wire fp_active;
+  wire [4:0] fp_uo;
   wire [15:0] cfg_wdata;
   wire txf_push;
   wire [15:0] txf_wdata;
@@ -64,6 +72,8 @@ module tt_um_rbhos971_protoemu (
       .lane(hlane),
       .cfg_we(cfg_we),
       .cfg_addr(cfg_addr),
+      .fp_we(fp_we),
+      .fp_cfg(fp_cfg),
       .cfg_wdata(cfg_wdata),
       .txf_push(txf_push),
       .txf_wdata(txf_wdata),
@@ -81,10 +91,28 @@ module tt_um_rbhos971_protoemu (
       .sram_dout(sram_dout)
   );
 
+  fastport u_fast (
+      .clk(clk),
+      .rst_n(rst_n),
+      .cfg(fp_cfg),
+      .cfg_we(fp_we),
+      .pins(ui_in[7:3]),
+      .tx_full(txf_full[fp_lane]),
+      .rx_empty(rxf_empty[fp_lane]),
+      .rx_head(rxf_rdata[{fp_lane, 4'd0} +: 16]),
+      .push(fp_push),
+      .wdata(fp_wdata),
+      .pop(fp_pop),
+      .lane(fp_lane),
+      .active(fp_active),
+      .uo(fp_uo)
+  );
+
   genvar i;
   generate
     for (i = 0; i < 4; i = i + 1) begin : g_lane
       wire sel = (hlane == i);
+      wire fsel = (fp_lane == i);
       pe_core u_core (
           .clk(clk),
           .rst_n(rst_n),
@@ -96,11 +124,11 @@ module tt_um_rbhos971_protoemu (
           .cfg_we(cfg_we & sel),
           .cfg_addr(cfg_addr),
           .cfg_wdata(cfg_wdata),
-          .txf_push(txf_push & sel),
-          .txf_wdata(txf_wdata),
+          .txf_push((txf_push & sel) | (fp_push & fsel)),
+          .txf_wdata((fp_push & fsel) ? fp_wdata : txf_wdata),
           .txf_full(txf_full[i]),
           .txf_empty(txf_empty[i]),
-          .rxf_pop(rxf_pop & sel),
+          .rxf_pop((rxf_pop & sel) | (fp_pop & fsel)),
           .rxf_rdata(rxf_rdata[i*16 +: 16]),
           .rxf_full(rxf_full[i]),
           .rxf_empty(rxf_empty[i]),
@@ -219,7 +247,7 @@ module tt_um_rbhos971_protoemu (
   wire [7:0] gpio_out = (oe0 & lane_out[7:0]) | (~oe0 & oe1 & lane_out[15:8]) | (~oe0 & ~oe1 & oe2 & lane_out[23:16]) | (~oe0 & ~oe1 & ~oe2 & oe3 & lane_out[31:24]);
   wire [7:0] gpio_oe = oe0 | oe1 | oe2 | oe3;
 
-  assign uo_out = {hmiso, gpio_out[6:0]};
+  assign uo_out = fp_active ? {hmiso, gpio_out[6:5], fp_uo} : {hmiso, gpio_out[6:0]};
   assign uio_out = gpio_out;
   assign uio_oe = gpio_oe;
 

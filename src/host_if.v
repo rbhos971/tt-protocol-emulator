@@ -12,7 +12,9 @@ module host_if (
     output reg [7:0] start_pc,
     output reg [1:0] lane,
     output reg cfg_we,
-    output reg [2:0] cfg_addr,
+    output reg [3:0] cfg_addr,
+    output reg fp_we,
+    output reg [3:0] fp_cfg,
     output reg [15:0] cfg_wdata,
     output reg txf_push,
     output reg [15:0] txf_wdata,
@@ -79,7 +81,9 @@ module host_if (
       start_pc <= 8'd0;
       lane <= 2'd0;
       cfg_we <= 1'b0;
-      cfg_addr <= 3'd0;
+      cfg_addr <= 4'd0;
+      fp_we <= 1'b0;
+      fp_cfg <= 4'd0;
       cfg_wdata <= 16'd0;
       txf_push <= 1'b0;
       txf_wdata <= 16'd0;
@@ -100,6 +104,7 @@ module host_if (
       st_cap <= 8'd0;
     end else begin
       restart <= 4'd0;
+      fp_we <= 1'b0;
       cfg_we <= 1'b0;
       txf_push <= 1'b0;
       rxf_pop <= 1'b0;
@@ -154,6 +159,10 @@ module host_if (
                   restart <= nb[3:0];
                   start_pc <= 8'd0;
                 end
+                8'h83: begin
+                  fp_we <= 1'b1;
+                  fp_cfg <= nb[3:0];
+                end
                 default: ;
               endcase
             end
@@ -168,7 +177,7 @@ module host_if (
               case (op)
                 8'h20: begin
                   cfg_we <= 1'b1;
-                  cfg_addr <= b1[2:0];
+                  cfg_addr <= b1[3:0];
                   cfg_wdata <= {b2, nb};
                 end
                 8'h10, 8'h70: begin
