@@ -1,0 +1,17 @@
+; UART RX, 8N1, LSB first. 8 ticks per bit: clkdiv = clk / (baud * 8), e.g. 240 for MIDI
+; (31250 baud) at 60 MHz. Pin: RX = in_base = jmp_pin. SHIFTCTRL: in right, no autopush.
+; Pushes each byte in bits 15:8. A byte with a bad stop bit (framing error) is dropped.
+.wrap_target
+start:
+    wait 0 pin 0
+    set x, 7 [10]
+bit:
+    in pins, 1 [6]
+    jmp x-- bit
+    jmp pin good
+    mov isr, null
+    wait 1 pin 0
+    jmp start
+good:
+    push block
+.wrap

@@ -1,4 +1,4 @@
-# Protocol emulator: v5.8 ISA and host interface
+# Protocol emulator: v6 ISA and host interface
 
 ## Overview
 
@@ -42,13 +42,15 @@ With `.side_set 0` that gives `jmp` a delay of 0-3, with `.side_set 1` one side 
 | op | Mnemonic | Argument | Behavior |
 |---|---|---|---|
 | 0 | `jmp cond, addr` | `[10:8]` cond, `[7:0]` addr | Jump if cond: always, `!x`, `x--`, `!y`, `y--`, `pin` (`jmp_pin`), `!osre`, `x!=y`. `!osre` means the OSR still holds unshifted bits; with autopull on it also counts words waiting in the TX FIFO and a pending stuff bit, so it reads as "more to send". `x--`/`y--` test non-zero, then decrement. |
-| 1 | `wait pol pin n` | `[7]` pol, `[2:0]` pin | Stall until pin `in_base + n` equals pol (relative, so programs can be moved to other pins). |
+| 1 | `wait pol pin n` / `wait pol irq n` | `[7]` pol, `[6:5]` source (0 pin, 1 irq), `[2:0]` index | Stall until pin `in_base + n` (relative, so programs can be moved to other pins) or shared flag `n` equals pol. `wait 1 irq n` clears the flag when it fires, so the flag is a token; lanes waiting on the same flag all fire in the same clock. |
 | 2 | `in src, bits` | `[7:5]` src, `[4:0]` bits | Shift bits from pins (at `in_base`), x, y, null, isr, osr into ISR. Autopush at `push_th`. |
 | 3 | `out dst, bits` | `[7:5]` dst, `[4:0]` bits | Shift bits out of OSR to pins (`out_base`, `out_count`), x, y, null, pindirs, pc. Autopull at `pull_th`. |
 | 4 | `push`/`pull [block|noblock]` | `[7]` pull, `[6]` block | Push ISR to RX FIFO and clear it, or pull TX FIFO into OSR. Non-blocking pull of an empty FIFO copies X. |
-| 5 | `mov dst, [op]src` | `[7:5]` dst, `[4:3]` op, `[2:0]` src | Copy with optional invert (`!`) or bit-reverse (`::`). dst: pins, x, y, isr, osr, pindirs, pc, crc. src: pins, x, y, isr, osr, null, crc (high half), crclo (low half of a 32-bit CRC, op `[4:3]` = 3), status (`[0]` stuff error, `[1]` Manchester end of frame). |
-| 6 | `set dst, imm` | `[7:5]` dst, `[4:0]` imm | Write a 5-bit value to pins (`set_base`, `set_count`), x, y, pindirs, or coder (reset the line coder: NRZI level = `imm[0]`, stuff counters cleared, `imm[1]` also clears the stuff error). |
-| 7 | `nop` | | Nothing (useful with side-set and delay). |
+| 5 | `mov dst, [op]src` | `[7:5]` dst, `[4:3]` op, `[2:0]` src | Copy with optional invert (`!`) or bit-reverse (`::`). dst: pins, x, y, isr, osr, pindirs, pc, crc. src: pins, x, y, isr, osr, null, crc (high half), crclo (low half of a 32-bit CRC, op `[4:3]` = 3), status (`[0]` stuff error, `[1]` end of frame (Manchester) or end of packet (SE0), `[2]` bus monitor mismatch). |
+| 6 | `set dst, imm` | `[7:5]` dst, `[4:0]` imm | Write a 5-bit value to pins (`set_base`, `set_count`), x, y, pindirs, or coder (reset the line coder and decoders: NRZI level = `imm[0]`, stuff counters cleared, the clock-recovery decoder waits for the next edge; `imm[1]` also clears the error flags). |
+| 7 | `irq set n` / `irq clear n` | `[6]` clear, `[2:0]` flag | Set or clear one of the 8 flags shared by all lanes and the host (`irq n` = `irq set n`). A flag set in one clock is seen by every lane in the next. |
+
+`nop` assembles to `mov y, y`.
 
 `.wrap_target` and `.wrap` set where execution loops back to without a `jmp`. `.origin N` places a program at SRAM address N, so several programs can be loaded side by side.
 
@@ -60,11 +62,11 @@ With `.side_set 0` that gives `jmp` a delay of 0-3, with `.side_set 1` one side 
 | 1 | PINCTRL | `[2:0]` out_base, `[5:3]` set_base, `[8:6]` in_base, `[11:9]` side_base, `[13:12]` side_n |
 | 2 | EXECCTRL | `[7:0]` wrap_top, `[15:8]` wrap_bottom (reset: wrap_top = 255, wrap_bottom = 0) |
 | 3 | SHIFTCTRL | `[0]` out shift right, `[1]` in shift right, `[2]` autopull, `[3]` autopush, `[8:4]` pull_th, `[13:9]` push_th (0 = 16) |
-| 4 | PINCTRL2 | `[3:0]` out_count, `[7:4]` set_count, `[10:8]` jmp_pin |
+| 4 | PINCTRL2 | `[3:0]` out_count, `[7:4]` set_count, `[10:8]` jmp_pin, `[11]` bus monitor (flag when a clock-recovery sample differs from the lane's own `out_base` pin, for CAN arbitration) |
 | 5 | CRCPOLY | CRC polynomial, left-aligned (see below) |
 | 6 | CRCSRC | `[1:0]` which bits feed the CRC: 0 none, 1 bits shifted by `out`, 2 bits shifted by `in`; `[2]` 32-bit CRC; `[3]` append the CRC on autopull; `[4]` invert the appended CRC; `[10:5]` appended length in bits |
 | 8 | CRCPOLYLO | Low 16 bits of a 32-bit CRC polynomial (with CRCSRC `[2]`) |
-| 7 | LINECTRL | `[0]` NRZI, `[1]` differential output, `[3:2]` bit stuffing: 0 off, 1 USB, 2 CAN, `[4]` Manchester, `[9:5]` Manchester TX half-bit length in ticks, `[14:10]` Manchester RX holdoff in clocks |
+| 7 | LINECTRL | `[0]` NRZI, `[1]` differential output (and, with clock recovery, SE0 detection on `in_base + 1`), `[3:2]` bit stuffing: 0 off, 1 USB, 2 CAN, `[4]` Manchester, `[9:5]` Manchester TX half-bit length or clock-recovery bit period, in ticks, `[14:10]` Manchester RX holdoff in clocks or clock-recovery sample point in ticks, `[15]` NRZ clock recovery for `in` |
 
 Pin groups wrap around modulo 8.
 
@@ -93,6 +95,8 @@ Reset the coder at the start of each packet with `set coder, v`.
   On receive, a hardware decoder watches the `in_base` pin. The mid-bit edge gives the bit (rising = 1, falling = 0); after each edge the decoder ignores the line for LINECTRL `[14:10]` clocks, so the edges between equal bits are skipped. Set the holdoff to about 3/4 of a bit (5 clocks for 10 Mbit/s at 60 MHz). The clock is recovered from every bit, so there is no drift limit on the frame length. `in pins, 1` waits for the next decoded bit. When the line stops toggling for more than twice the holdoff after a frame, the end-of-frame flag (`mov dst, status` bit 1) is set and `in` stops waiting; the next edge clears it again, so stray edges such as a link pulse between frames cannot end the next frame early. `set coder, n` clears the decoder for the next frame.
   `manchester_tx.pe` and `manchester_rx.pe` move raw Manchester bits. `ethernet_tx.pe` and `ethernet_rx.pe` handle whole 10BASE-T frames: the transmitter sends normal link pulses while idle, makes the preamble and SFD itself and appends the FCS from the CRC unit; the receiver skips the preamble, finds the SFD and returns the CRC residue (0xC704DD7B for a good FCS).
 
+- **NRZ clock recovery** (LINECTRL `[15]`). For NRZ protocols where firmware cannot count clocks (CAN, full-speed USB), a hardware decoder recovers the bit clock: every edge on the `in_base` pin restarts the bit phase, the pin is sampled `[14:10]` ticks after the edge and then every `[9:5]` ticks while the level holds. The decoder NRZI-decodes and destuffs the samples (stuff errors set status bit 0), so `in pins, 1` waits for the next real data bit and counted loops count data bits only. With `[1]` set it also watches `in_base + 1`: both pins low (USB SE0) sets status bit 1 and makes `in` stop waiting. `set coder` clears it, after which it waits for the next edge, so firmware clears it while the line idles and the frame's first edge starts it. With the bus monitor on (PINCTRL2 `[11]`), every sample is compared with the lane's own `out_base` pin, and a mismatch (lost CAN arbitration, bit error) sets status bit 2. The input synchronizer adds 2 clocks, so the sample point is measured from 2 clocks after the real edge; at 5 clocks per bit (full-speed USB) use 1.
+
 ## Host SPI commands
 
 One command per CS_n frame, MSB first. Read data always comes back in bytes 3 and 4 (0-indexed) of the frame. For commands `10` to `7x`, bits `[3:2]` of the command byte select the lane (so `14` writes lane 1's SRAM, `68` reads lane 2's status); the codes below are for lane 0.
@@ -110,6 +114,8 @@ One command per CS_n frame, MSB first. Read data always comes back in bytes 3 an
 | `71 addr xx HI LO` | Read SRAM word (core halted) |
 | `80 mask` / `81 mask` / `82 mask` | Run / halt / restart every lane whose bit is set in `mask`, in the same clock cycle |
 | `83 m` | Fast port: `m[3]` on, `m[2]` direction (0 push into the TX FIFO, 1 pop from the RX FIFO), `m[1:0]` lane. `83 00` turns it off |
+| `84 m` / `85 m` | Set / clear the shared flags whose bits are set in `m` |
+| `60 xx xx ST FL` | Byte 4 of a status frame is the 8 shared flags |
 
 ## Fast port
 

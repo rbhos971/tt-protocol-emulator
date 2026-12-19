@@ -2187,3 +2187,996 @@ async def test_crc_on_in_left_partial(dut):
         crc = crc_bits(bits, 16, 0x1021, crc)
         got = await host.pop()
         assert got == crc, f"x={x:#06x}: crc {got:#06x}, want {crc:#06x}"
+
+
+# ---------------------------------------------------------------- CAN 2.0A (clock recovery, stuffing, CRC-15, arbitration, ACK)
+
+CAN_CLKDIV, CAN_BIT_NS = 3, 960.0  # 20 ticks of 3 clocks at the 16 ns test clock
+LC_RCV = 1 << 15
+CAN_POLY = 0x4599
+
+
+def can_lc(sample):
+    return LC_STUFF_CAN | LC_RCV | 20 << 5 | sample << 10
+
+
+def can_bits(ident, data, rtr=0):
+    """SOF through the last data bit, unstuffed."""
+    bits = [0] + [(ident >> i) & 1 for i in range(10, -1, -1)] + [rtr, 0, 0]
+    bits += [(len(data) >> i) & 1 for i in range(3, -1, -1)]
+    for b in data:
+        bits += [(b >> i) & 1 for i in range(7, -1, -1)]
+    return bits
+
+
+def can_crc(bits):
+    c = crc_bits(bits, 15, CAN_POLY, 0)
+    return [(c >> i) & 1 for i in range(14, -1, -1)]
+
+
+def can_stuff(bits):
+    out, run, last = [], 0, None
+    for b in bits:
+        out.append(b)
+        run = run + 1 if b == last else 1
+        last = b
+        if run == 5:
+            out.append(1 - b)
+            last, run = 1 - b, 1
+    return out
+
+
+class CanBus:
+    """Wired-AND bus: chip TXD = GPIO0 (read back on GPIO0), RXD = GPIO1, plus a reference node."""
+
+    def __init__(self, dut):
+        self.dut = dut
+        self.tb = 1
+        self.log = []
+        cocotb.start_soon(self._wire())
+
+    def chip_txd(self):
+        oe, out = int(self.dut.uio_oe.value), int(self.dut.uio_out.value)
+        return (out & 1) if oe & 1 else 1
+
+    def bus(self):
+        return self.chip_txd() & self.tb
+
+    async def _wire(self):
+        while True:
+            await RisingEdge(self.dut.clk)
+            self.dut.uio_in.value = self.chip_txd() | self.bus() << 1
+
+    async def sof(self):
+        while self.bus() == 1:
+            await RisingEdge(self.dut.clk)
+
+    async def wait_idle(self, bits=11, ns=CAN_BIT_NS):
+        n = 0
+        while n < bits:
+            await Timer(ns, unit="ns")
+            n = n + 1 if self.bus() else 0
+
+    async def send(self, ident, data, ns=CAN_BIT_NS, sync=None):
+        """Reference transmitter. Returns 'ack', 'noack' or 'lost'."""
+        bits = can_bits(ident, data)
+        stuffed = can_stuff(bits + can_crc(bits))
+        if sync is not None:
+            await sync
+        for i, b in enumerate(stuffed):
+            self.tb = b
+            await Timer(round(ns * 0.7, 3), unit="ns")
+            if b == 1 and self.bus() == 0 and i < 20:
+                self.tb = 1
+                return "lost"
+            await Timer(round(ns * 0.3, 3), unit="ns")
+        self.tb = 1
+        await Timer(round(ns * 1.7, 3), unit="ns")
+        acked = self.bus() == 0
+        await Timer(round(ns * 10.3, 3), unit="ns")
+        return "ack" if acked else "noack"
+
+    async def receive(self, ack=True, ns=CAN_BIT_NS):
+        """Reference receiver: hard sync on SOF, resync on every edge, destuff, check CRC, ACK."""
+        while self.bus() == 1:
+            await RisingEdge(self.dut.clk)
+        t_edge = cocotb.utils.get_sim_time("ns")
+        bits, raw_run, last, need = [], 0, None, None
+        prev = 0
+        while need is None or len(bits) < need:
+            target = t_edge + ns * 0.6
+            while cocotb.utils.get_sim_time("ns") < target:
+                await RisingEdge(self.dut.clk)
+                v = self.bus()
+                if v != prev:
+                    t_edge = cocotb.utils.get_sim_time("ns")
+                    target = t_edge + ns * 0.6
+                    prev = v
+            b = self.bus()
+            t_edge += ns
+            if raw_run == 5:
+                raw_run, last = 1, b
+                continue
+            raw_run = raw_run + 1 if b == last else 1
+            last = b
+            bits.append(b)
+            if len(bits) == 19:
+                dlc = min(8, int("".join(map(str, bits[15:19])), 2))
+                need = 19 + 8 * dlc + 15
+        crc_ok = can_crc(bits[:-15]) == bits[-15:]
+        await Timer(t_edge - cocotb.utils.get_sim_time("ns") + ns, unit="ns")
+        if ack:
+            self.tb = 0
+        await Timer(ns, unit="ns")
+        self.tb = 1
+        ident = int("".join(map(str, bits[1:12])), 2)
+        dlc = int("".join(map(str, bits[15:19])), 2)
+        data = [int("".join(map(str, bits[19 + 8 * k:27 + 8 * k])), 2) for k in range(dlc)]
+        return ident, data, crc_ok
+
+
+async def can_setup(host, tx_lane=1, rx_lane=0):
+    if tx_lane is not None:
+        prog = fw("can_tx.pe")
+        await host.load(prog, lane=tx_lane)
+        await host.cfg(CFG_CLKDIV, CAN_CLKDIV, lane=tx_lane)
+        await host.cfg(CFG_PINCTRL, pinctrl(out_base=0, set_base=0, in_base=1), lane=tx_lane)
+        await host.cfg(CFG_PINCTRL2, 1 | 1 << 4 | 1 << 8 | 1 << 11, lane=tx_lane)
+        await host.cfg(CFG_SHIFTCTRL, shiftctrl(out_right=0, autopull=1, pull_th=15), lane=tx_lane)
+        await host.cfg(CFG_LINECTRL, can_lc(14), lane=tx_lane)
+        await host.cfg(CFG_CRCPOLY, CAN_POLY << 1, lane=tx_lane)
+        await host.cfg(CFG_CRCSRC, CRCSRC_OUT | CRC_APPEND | 15 << 5, lane=tx_lane)
+        await host.cfg(CFG_EXECCTRL, prog.execctrl(), lane=tx_lane)
+        await host.restart(tx_lane)
+        await host.run(tx_lane)
+    if rx_lane is not None:
+        prog = fw("can_rx.pe")
+        await host.load(prog, lane=rx_lane)
+        await host.cfg(CFG_CLKDIV, CAN_CLKDIV, lane=rx_lane)
+        await host.cfg(CFG_PINCTRL, pinctrl(set_base=0, in_base=1), lane=rx_lane)
+        await host.cfg(CFG_PINCTRL2, 1 << 4, lane=rx_lane)
+        await host.cfg(CFG_SHIFTCTRL, shiftctrl(in_right=0), lane=rx_lane)
+        await host.cfg(CFG_LINECTRL, can_lc(12), lane=rx_lane)
+        await host.cfg(CFG_CRCPOLY, CAN_POLY << 1, lane=rx_lane)
+        await host.cfg(CFG_CRCSRC, CRCSRC_IN, lane=rx_lane)
+        await host.cfg(CFG_EXECCTRL, prog.execctrl(), lane=rx_lane)
+        await host.restart(rx_lane)
+        await host.run(rx_lane)
+
+
+async def can_queue(host, ident, data, lane=1):
+    bits = can_bits(ident, data)
+    d = (15 - len(bits) % 15) % 15
+    bits = [0] * d + bits
+    await host.halt(lane)
+    await host.push(d, lane=lane)
+    for i in range(0, len(bits), 15):
+        chunk = bits[i:i + 15]
+        await host.push(int("".join(map(str, chunk)), 2) << 1, lane=lane)
+    await host.run(lane)
+
+
+async def can_chip_receive(host, lane=0):
+    hdr = await host.pop(timeout=20000, lane=lane)
+    dlc = await host.pop(timeout=20000, lane=lane)
+    data = [await host.pop(timeout=20000, lane=lane) for _ in range(min(dlc, 8))]
+    residue = await host.pop(timeout=20000, lane=lane)
+    status = await host.pop(timeout=20000, lane=lane)
+    return (hdr >> 3) & 0x7FF, dlc, data, residue, status
+
+
+@cocotb.test()
+async def test_can_chip_transmits(dut):
+    """The chip sends CAN frames (stuffing and CRC-15 in hardware); the reference node receives and ACKs them."""
+    host = await reset(dut)
+    bus = CanBus(dut)
+    await can_setup(host, rx_lane=None)
+    edges = []
+
+    async def watch():
+        prev = 1
+        while True:
+            await RisingEdge(dut.clk)
+            v = bus.chip_txd()
+            if v != prev:
+                edges.append(cocotb.utils.get_sim_time("ns"))
+                prev = v
+
+    cocotb.start_soon(watch())
+    for ident, data in ((0x123, [0x11, 0x22, 0x33]), (0x7FF, []), (0x000, [0x00] * 8), (0x555, [0xFF, 0x00, 0xAA, 0x55, 0x0F])):
+        rx = cocotb.start_soon(bus.receive())
+        edges.clear()
+        await can_queue(host, ident, data)
+        got = await rx
+        frame_edges = [t for t in edges if t - edges[0] < CAN_BIT_NS * 120]
+        for t in frame_edges:
+            k = (t - edges[0]) / CAN_BIT_NS
+            assert abs(k - round(k)) * CAN_BIT_NS < 20, f"TXD edge {k:.3f} bits after SOF: off the bit grid"
+        assert got == (ident, data, True), f"reference node got {got}"
+        assert await host.pop(timeout=20000, lane=1) == 0, "acknowledged"
+        await bus.wait_idle()
+
+
+@cocotb.test()
+async def test_can_chip_receives_and_acks(dut):
+    """The reference node sends frames at a clock 1.5% off; the chip's receive lane decodes them, checks the CRC and ACKs."""
+    host = await reset(dut)
+    bus = CanBus(dut)
+    await can_setup(host, tx_lane=None)
+    random.seed(2001)
+    for ns in (CAN_BIT_NS, CAN_BIT_NS * 1.015, CAN_BIT_NS * 0.985):
+        ident, data = random.randrange(2048), [random.randrange(256) for _ in range(random.randrange(9))]
+        rx = cocotb.start_soon(can_chip_receive(host))
+        result = await bus.send(ident, data, ns=ns)
+        assert result == "ack", f"bit {ns:.1f} ns: {result}"
+        got = await rx
+        assert got == (ident, len(data), data, 0, 0), f"bit {ns:.1f} ns: chip got {got}"
+        await bus.wait_idle()
+    for ident, data in ((0x07F, [0x07, 0x80, 0xF8, 0x7F]), (0x7C1, [0x00, 0x0F, 0xFF, 0xE0])):
+        stuffed = can_stuff(can_bits(ident, data) + can_crc(can_bits(ident, data)))
+        assert any(stuffed[i:i + 6] in ([0, 0, 0, 0, 0, 1, 1, 1, 1][:6],) for i in range(len(stuffed))), "frame has a stuff bit inside a run"
+        rx = cocotb.start_soon(can_chip_receive(host))
+        assert await bus.send(ident, data) == "ack"
+        assert await rx == (ident, len(data), data, 0, 0), f"long runs: chip got {await rx}"
+        await bus.wait_idle()
+
+
+@cocotb.test()
+async def test_can_arbitration(dut):
+    """Simultaneous start: the lower identifier wins bit by bit; the loser stops, and the winner's frame arrives intact."""
+    host = await reset(dut)
+    bus = CanBus(dut)
+    await can_setup(host)
+    rx_chip = cocotb.start_soon(can_chip_receive(host, lane=0))
+    tb = cocotb.start_soon(bus.send(0x2A4, [0x99, 0x01], sync=bus.sof()))
+    await can_queue(host, 0x2A5, [0xC3], lane=1)
+    result = await tb
+    assert result == "ack", f"reference node (lower id) must win: {result}"
+    assert await host.pop(timeout=20000, lane=1) & 4, "chip transmitter reports lost arbitration"
+    assert await rx_chip == (0x2A4, 2, [0x99, 0x01], 0, 0)
+    await bus.wait_idle()
+    await host.restart(1)
+    await host.run(1)
+    rx_tb = cocotb.start_soon(bus.receive())
+    await ClockCycles(dut.clk, 10)
+    rx_chip = cocotb.start_soon(can_chip_receive(host, lane=0))
+    tb = cocotb.start_soon(bus.send(0x101, [0x00], sync=bus.sof()))
+    await can_queue(host, 0x100, [0x5A], lane=1)
+    lost = await tb
+    assert lost == "lost", f"reference node (higher id) must back off: {lost}"
+    assert await rx_tb == (0x100, [0x5A], True)
+    assert await host.pop(timeout=20000, lane=1) == 0
+    assert (await rx_chip)[:4] == (0x100, 1, [0x5A], 0)
+
+
+@cocotb.test()
+async def test_can_errors(dut):
+    """No ACK is reported, and a frame with a bad CRC gives a nonzero residue."""
+    host = await reset(dut)
+    bus = CanBus(dut)
+    await can_setup(host, rx_lane=None)
+    rx = cocotb.start_soon(bus.receive(ack=False))
+    await can_queue(host, 0x321, [0x42])
+    await rx
+    assert await host.pop(timeout=20000, lane=1) == 0xFFFF, "no ACK"
+    await bus.wait_idle()
+    host2 = host
+    await host2.halt(1)
+    await can_setup(host2, tx_lane=None)
+    bits = can_bits(0x0F0, [0x12, 0x34])
+    crc = can_crc(bits)
+    crc[3] ^= 1
+    stuffed = can_stuff(bits + crc)
+    rx = cocotb.start_soon(can_chip_receive(host2))
+    for b in stuffed:
+        bus.tb = b
+        await Timer(CAN_BIT_NS, unit="ns")
+    bus.tb = 1
+    await Timer(CAN_BIT_NS * 12, unit="ns")
+    got = await rx
+    assert got[:3] == (0x0F0, 2, [0x12, 0x34]) and got[3] != 0, f"bad CRC must give a nonzero residue: {got}"
+
+
+
+# ---------------------------------------------------------------- inter-lane flags (irq / wait irq)
+
+
+async def flags(host):
+    return (await host.xfer([0x60, 0, 0, 0, 0]))[4]
+
+
+async def load_run(host, lane, src, pins2=None, pctl=None):
+    prog = assemble(src)
+    await host.load(prog, lane=lane)
+    if pins2 is not None:
+        await host.cfg(CFG_PINCTRL2, pins2, lane=lane)
+    if pctl is not None:
+        await host.cfg(CFG_PINCTRL, pctl, lane=lane)
+    await host.cfg(CFG_EXECCTRL, prog.execctrl(), lane=lane)
+    await host.restart(lane)
+    return prog
+
+
+@cocotb.test()
+async def test_irq_host_set_clear_read(dut):
+    """The host sets, clears and reads the eight shared flags; a lane's irq set/clear shows up there too."""
+    host = await reset(dut)
+    assert await flags(host) == 0
+    await host.xfer([0x84, 0xA5])
+    assert await flags(host) == 0xA5
+    await host.xfer([0x85, 0x21])
+    assert await flags(host) == 0x84
+    await load_run(host, 1, "irq set 1\nirq clear 7\nirq 3\npark:\njmp park\n")
+    await host.run(1)
+    await ClockCycles(dut.clk, 20)
+    assert await flags(host) == 0x0E, f"flags {await flags(host):#04x}"
+    await host.xfer([0x81, 0x0F])
+    await host.xfer([0x85, 0xFF])
+    for lane in range(4):
+        await load_run(host, lane, f"irq set {lane + 4}\npark:\njmp park\n")
+    await host.xfer([0x80, 0x0F])
+    await ClockCycles(dut.clk, 20)
+    assert await flags(host) == 0xF0, f"every lane sets its own flag: {await flags(host):#04x}"
+
+
+@cocotb.test()
+async def test_irq_broadcast_starts_lanes_together(dut):
+    """Three lanes wait on one flag; when it is set they all move their pin in the same clock, and the flag is consumed."""
+    host = await reset(dut)
+    for lane in (1, 2, 3):
+        await load_run(host, lane, f"set pindirs, 1\nwait 1 irq 6\nset pins, 1\npark:\njmp park\n",
+                       pins2=1 << 4, pctl=pinctrl(set_base=lane))
+        await host.run(lane)
+    await ClockCycles(dut.clk, 30)
+    assert int(dut.uio_out.value) & 0x0E == 0, "nobody moves before the flag"
+    await host.xfer([0x84, 0x40])
+    seen = None
+    for _ in range(40):
+        await RisingEdge(dut.clk)
+        v = int(dut.uio_out.value) & 0x0E
+        if v:
+            seen = v
+            break
+    assert seen == 0x0E, f"all three pins in the same clock, got {seen:#04x}"
+    assert await flags(host) & 0x40 == 0, "wait 1 irq consumes the flag"
+
+
+@cocotb.test()
+async def test_irq_ping_pong(dut):
+    """Two lanes hand a token back and forth through flags 0 and 1; lane 0 counts round trips."""
+    host = await reset(dut)
+    await load_run(host, 0, """
+        mov x, ~null
+    loop:
+        irq set 0
+        wait 1 irq 1
+        jmp x-- loop
+    """)
+    await load_run(host, 1, """
+    .wrap_target
+        wait 1 irq 0
+        nop [2]
+        irq set 1
+    .wrap
+    """)
+    await host.xfer([0x80, 0x03])
+    await ClockCycles(dut.clk, 100)
+    x0 = int(dut.user_project.g_lane[0].u_core.x.value)
+    await ClockCycles(dut.clk, 800)
+    x1 = int(dut.user_project.g_lane[0].u_core.x.value)
+    await host.xfer([0x81, 0x03])
+    assert x0 - x1 == 100, f"{x0 - x1} round trips in 800 clocks: each must take exactly 8 (1 clock per flag hop)"
+    assert await flags(host) & 0xFC == 0, "no stray flags"
+
+
+@cocotb.test()
+async def test_irq_wait_0_and_no_clear(dut):
+    """wait 0 irq waits for a clear and leaves the flag alone; wait 1 irq stalls while the flag is clear."""
+    host = await reset(dut)
+    await host.xfer([0x84, 0x08])
+    await load_run(host, 2, "set pindirs, 1\nwait 0 irq 3\nset pins, 1\nwait 1 irq 2\nset pins, 0\npark:\njmp park\n",
+                   pins2=1 << 4, pctl=pinctrl(set_base=4))
+    await host.run(2)
+    await ClockCycles(dut.clk, 30)
+    assert pin(dut, 4) == 0, "flag 3 is still set"
+    await host.xfer([0x85, 0x08])
+    await ClockCycles(dut.clk, 10)
+    assert pin(dut, 4) == 1, "released by the clear"
+    await ClockCycles(dut.clk, 30)
+    assert pin(dut, 4) == 1, "flag 2 not set yet"
+    await host.xfer([0x84, 0x04])
+    await ClockCycles(dut.clk, 10)
+    assert pin(dut, 4) == 0
+    assert await flags(host) == 0
+
+
+# ---------------------------------------------------------------- device emulation: I2C target
+
+
+class EepromModel:
+    """Host side of i2c_target.pe: a 24C02-style EEPROM at one address, served from the lane's FIFOs."""
+
+    def __init__(self, host, lane, addr=0x50):
+        self.host, self.lane, self.addr = host, lane, addr
+        self.mem = [0xFF] * 256
+        self.ptr = 0
+        self.events = []
+        self.first = False
+
+    async def run(self):
+        while True:
+            w = await self.host.pop(timeout=10**7, lane=self.lane)
+            self.events.append(w)
+            if w & 0x100 and w < 0x200:
+                byte = w & 0xFF
+                if byte >> 1 != self.addr:
+                    await self.host.push(2, lane=self.lane)
+                elif byte & 1:
+                    await self.host.push(1, lane=self.lane)
+                else:
+                    self.first = True
+                    await self.host.push(0, lane=self.lane)
+            elif w == 0x300:
+                await self.host.push(self.mem[self.ptr] << 8, lane=self.lane)
+                self.ptr = (self.ptr + 1) & 0xFF
+            elif w < 0x100:
+                if self.first:
+                    self.ptr, self.first = w, False
+                else:
+                    self.mem[self.ptr] = w
+                    self.ptr = (self.ptr + 1) & 0xFF
+
+
+async def i2c_loopback(dut):
+    host = await reset(dut)
+
+    async def bus():
+        while True:
+            await RisingEdge(dut.clk)
+            oe = int(dut.uio_oe.value)
+            dut.uio_in.value = (0 if oe & 0x40 else 0x40) | (0 if oe & 0x80 else 0x80)
+
+    cocotb.start_soon(bus())
+    ctrl = fw("i2c_controller.pe")
+    await host.load(ctrl, lane=0)
+    await host.cfg(CFG_CLKDIV, 15, lane=0)
+    await host.cfg(CFG_PINCTRL, pinctrl(out_base=6, set_base=7, in_base=6), lane=0)
+    await host.cfg(CFG_PINCTRL2, 1 | 1 << 4, lane=0)
+    await host.cfg(CFG_SHIFTCTRL, shiftctrl(out_right=0, in_right=0), lane=0)
+    await host.cfg(CFG_EXECCTRL, ctrl.execctrl(), lane=0)
+    tgt = fw("i2c_target.pe")
+    await host.load(tgt, lane=1)
+    await host.cfg(CFG_CLKDIV, 1, lane=1)
+    await host.cfg(CFG_PINCTRL, pinctrl(out_base=6, set_base=7, in_base=6), lane=1)
+    await host.cfg(CFG_PINCTRL2, 1 | 1 << 4 | 7 << 8, lane=1)
+    await host.cfg(CFG_SHIFTCTRL, shiftctrl(out_right=0, in_right=0, pull_th=8), lane=1)
+    await host.cfg(CFG_EXECCTRL, tgt.execctrl(), lane=1)
+    await host.restart(0)
+    await host.restart(1)
+    await host.xfer([0x80, 0x03])
+    eeprom = EepromModel(host, 1)
+    cocotb.start_soon(eeprom.run())
+    return host, eeprom, I2CController(host, ctrl, 15, lane=0)
+
+
+@cocotb.test()
+async def test_i2c_target_eeprom(dut):
+    """The chip emulates an I2C EEPROM on one lane and drives it from its own I2C controller lane: write, repeated-start read."""
+    host, eeprom, i2c = await i2c_loopback(dut)
+    data = [0xDE, 0xAD, 0xBE, 0xEF]
+    acks = await i2c.write_regs(0x50, 0x20, data)
+    assert acks == [0] * 6, f"acks {acks}"
+    assert eeprom.mem[0x20:0x24] == data
+    acks, got = await i2c.read_regs(0x50, 0x21, 3)
+    assert acks == [0, 0, 0] and got == data[1:], f"acks {acks}, read {[hex(b) for b in got]}"
+    for _ in range(200):
+        if eeprom.events.count(0x200) == 2:
+            break
+        await ClockCycles(dut.clk, 100)
+    assert eeprom.events.count(0x200) == 2, f"two STOPs seen, events {[hex(e) for e in eeprom.events]}"
+
+
+@cocotb.test()
+async def test_i2c_target_nack_and_recovery(dut):
+    """A wrong address is NACKed; the target then answers the next transaction normally."""
+    host, eeprom, i2c = await i2c_loopback(dut)
+    await i2c.start()
+    assert await i2c.write(0x51 << 1) == 1, "wrong address must be NACKed"
+    await i2c.stop()
+    acks = await i2c.write_regs(0x50, 0x00, [0x5A])
+    assert acks == [0, 0, 0] and eeprom.mem[0] == 0x5A
+
+
+# ---------------------------------------------------------------- device emulation: SPI target
+
+
+class SpiCtrlTB:
+    """Testbench SPI controller, mode 0: MOSI = GPIO5, SCK = GPIO6, CS = GPIO7, MISO = GPIO4."""
+
+    def __init__(self, dut, half=30):
+        self.dut, self.half = dut, half
+        self.v = 0x80
+        dut.uio_in.value = self.v
+
+    def _set(self, bit, val):
+        self.v = (self.v & ~(1 << bit)) | (val << bit)
+        self.dut.uio_in.value = self.v
+
+    async def xfer(self, data):
+        self._set(7, 0)
+        await ClockCycles(self.dut.clk, self.half)
+        got = []
+        for b in data:
+            r = 0
+            for i in range(7, -1, -1):
+                self._set(5, (b >> i) & 1)
+                await ClockCycles(self.dut.clk, self.half)
+                self._set(6, 1)
+                r = r << 1 | ((int(self.dut.uio_out.value) >> 4) & 1)
+                await ClockCycles(self.dut.clk, self.half)
+                self._set(6, 0)
+            got.append(r)
+        await ClockCycles(self.dut.clk, self.half)
+        self._set(7, 1)
+        await ClockCycles(self.dut.clk, 4 * self.half)
+        return got
+
+
+@cocotb.test()
+async def test_spi_target(dut):
+    """The chip as an SPI peripheral: received bytes framed by CS, replies from the FIFO, 0xFF when empty, MISO released."""
+    host = await reset(dut)
+    spi = SpiCtrlTB(dut)
+    prog = fw("spi_target.pe")
+    await host.load(prog, lane=2)
+    await host.cfg(CFG_CLKDIV, 1, lane=2)
+    await host.cfg(CFG_PINCTRL, pinctrl(out_base=4, set_base=4, in_base=5), lane=2)
+    await host.cfg(CFG_PINCTRL2, 1 | 1 << 4, lane=2)
+    await host.cfg(CFG_SHIFTCTRL, shiftctrl(out_right=0, in_right=0, autopush=1, push_th=8, pull_th=8), lane=2)
+    await host.cfg(CFG_EXECCTRL, prog.execctrl(), lane=2)
+    await host.restart(2)
+    await host.run(2)
+    await ClockCycles(dut.clk, 50)
+    assert int(dut.uio_oe.value) & 0x10 == 0, "MISO released while CS is high"
+    random.seed(5)
+    for n_reply, n_bytes in ((3, 3), (2, 4), (0, 2)):
+        reply = [random.randrange(256) for _ in range(n_reply)]
+        sent = [random.randrange(256) for _ in range(n_bytes)]
+        for r in reply:
+            await host.push(r << 8, lane=2)
+        got_miso = await spi.xfer(sent)
+        assert got_miso == reply + [0xFF] * (n_bytes - n_reply), f"MISO {[hex(b) for b in got_miso]}"
+        got = [await host.pop(timeout=5000, lane=2) for _ in range(n_bytes + 1)]
+        assert got == sent + [0x100], f"received {[hex(w) for w in got]}"
+        assert int(dut.uio_oe.value) & 0x10 == 0, "MISO released after CS"
+
+
+# ---------------------------------------------------------------- more protocols: WS2812, UART RX / MIDI, DMX512, IR, 1-Wire, logic analyzer
+
+
+async def edges_on(dut, pinno, n_clocks, getter=None):
+    """Record (clock, level) at every change of a pin for n_clocks."""
+    get = getter or (lambda: pin(dut, pinno))
+    out, prev = [], get()
+    for t in range(n_clocks):
+        await RisingEdge(dut.clk)
+        v = get()
+        if v != prev:
+            out.append((t, v))
+            prev = v
+    return out
+
+
+@cocotb.test()
+async def test_ws2812(dut):
+    """NeoPixel waveform: 0 = 5 ticks high, 1 = 10 ticks high, 15 ticks per bit, then low to latch."""
+    host = await reset(dut)
+    prog = fw("ws2812.pe")
+    await host.load(prog)
+    await host.cfg(CFG_CLKDIV, 5)
+    await host.cfg(CFG_PINCTRL, pinctrl(set_base=0, side_base=0, side_n=1))
+    await host.cfg(CFG_PINCTRL2, 1 << 4)
+    await host.cfg(CFG_SHIFTCTRL, shiftctrl(out_right=0, autopull=1, pull_th=8))
+    await host.cfg(CFG_EXECCTRL, prog.execctrl())
+    await host.restart()
+    colours = [0x12, 0xFF, 0x00, 0xA5, 0x3C, 0x81]
+    for c in colours[:6]:
+        await host.push(c << 8)
+    rec = cocotb.start_soon(edges_on(dut, 0, 75 * 50))
+    await host.run()
+    ev = await rec
+    rises = [t for t, v in ev if v == 1]
+    falls = [t for t, v in ev if v == 0]
+    bits = []
+    for r in rises:
+        f = next(t for t in falls if t > r)
+        bits.append({25: 0, 50: 1}.get(f - r, f"bad high {f - r}"))
+    want = [(c >> i) & 1 for c in colours for i in range(7, -1, -1)]
+    assert bits == want, f"bits {bits}"
+    assert all(b - a == 75 for a, b in zip(rises, rises[1:])), "1.25 us per bit, no gaps between bytes"
+    assert pin(dut, 0) == 0, "line low after the data (latch)"
+
+
+async def uart_drive(dut, pinmask, byte, bit_clks, stop=1):
+    bits = [0] + [(byte >> i) & 1 for i in range(8)] + [stop]
+    for b in bits:
+        set_in(dut, pinmask, pinmask if b else 0)
+        await ClockCycles(dut.clk, bit_clks)
+    set_in(dut, pinmask, pinmask)
+
+
+@cocotb.test()
+async def test_uart_rx_midi(dut):
+    """UART receive at MIDI speed (31250 baud): a note-on message arrives; a byte with a bad stop bit is dropped."""
+    host = await reset(dut)
+    set_in(dut, 1, 1)
+    prog = fw("uart_rx.pe")
+    clkdiv = 250
+    await host.load(prog)
+    await host.cfg(CFG_CLKDIV, clkdiv)
+    await host.cfg(CFG_PINCTRL, pinctrl(in_base=0))
+    await host.cfg(CFG_PINCTRL2, 0 << 8)
+    await host.cfg(CFG_SHIFTCTRL, shiftctrl(in_right=1))
+    await host.cfg(CFG_EXECCTRL, prog.execctrl())
+    await host.restart()
+    await host.run()
+    await ClockCycles(dut.clk, 100)
+    for b in (0x90, 0x3C):
+        await uart_drive(dut, 1, b, clkdiv * 8)
+    await uart_drive(dut, 1, 0x55, clkdiv * 8, stop=0)
+    await ClockCycles(dut.clk, clkdiv * 16)
+    await uart_drive(dut, 1, 0x64, clkdiv * 8)
+    got = [(await host.pop(timeout=5000)) >> 8 for _ in range(3)]
+    assert got == [0x90, 0x3C, 0x64], f"got {[hex(b) for b in got]}"
+    assert (await host.status()) & ST_RXE, "the framing-error byte was dropped"
+
+
+@cocotb.test()
+async def test_dmx512(dut):
+    """DMX512 packet: break >= 88 us, mark-after-break >= 8 us, then the start code and slots as 8N2 at 250 kbaud."""
+    host = await reset(dut)
+    prog = fw("dmx512_tx.pe")
+    clkdiv = 31
+    await host.load(prog)
+    await host.cfg(CFG_CLKDIV, clkdiv)
+    await host.cfg(CFG_PINCTRL, pinctrl(out_base=0, set_base=0))
+    await host.cfg(CFG_PINCTRL2, 1 | 1 << 4)
+    await host.cfg(CFG_SHIFTCTRL, shiftctrl(out_right=1))
+    await host.cfg(CFG_EXECCTRL, prog.execctrl())
+    await host.restart()
+    slots = [0x00, 0xFF, 0x80, 0x01, 0x7E]
+    words = [slots[0] << 1 | 1] + [s << 1 for s in slots[1:]]
+    for w in words:
+        await host.push(w)
+    rec = cocotb.start_soon(edges_on(dut, 0, 40000))
+    await host.run()
+    ev = await rec
+    bit = clkdiv * 8
+    t_brk = ev[0][0] if ev[0][1] == 0 else ev[1][0]
+    i = [k for k, (t, v) in enumerate(ev) if t == t_brk][0]
+    brk = ev[i + 1][0] - t_brk
+    mab = ev[i + 2][0] - ev[i + 1][0]
+    assert brk * 16e-9 >= 88e-6 and mab * 16e-9 >= 8e-6, f"break {brk * 16e-3:.1f} us, MAB {mab * 16e-3:.1f} us"
+
+    def level(t):
+        lv = 1
+        for tt, v in ev:
+            if tt > t:
+                break
+            lv = v
+        return lv
+
+    t = ev[i + 2][0]
+    got = []
+    for _ in slots:
+        while level(t) == 1:
+            t += 1
+        byte = sum(level(t + bit // 2 + bit * (k + 1)) << k for k in range(8))
+        assert level(t + bit // 2 + bit * 9) == 1 and level(t + bit // 2 + bit * 10) == 1, "two stop bits"
+        got.append(byte)
+        t += bit * 11 - bit // 2
+    assert got == slots, f"slots {[hex(b) for b in got]}"
+
+
+def nec_words(addr, cmd, cyc):
+    def mark(n):
+        return (n - 1) << 1 | 1
+
+    def space(n):
+        return (n - 1) << 1
+
+    data = [addr, addr ^ 0xFF, cmd, cmd ^ 0xFF]
+    w = [mark(16 * cyc), space(8 * cyc)]
+    for b in data:
+        for i in range(8):
+            w += [mark(cyc), space(3 * cyc if (b >> i) & 1 else cyc)]
+    return w + [mark(cyc), space(cyc)]
+
+
+def nec_decode(units):
+    """units: alternating mark/space lengths; returns (addr, cmd) or raises."""
+    m0, s0 = units[0], units[1]
+    unit = m0 / 16
+    assert abs(s0 / unit - 8) < 1, f"leader space {s0 / unit:.1f} units"
+    bits = []
+    for k in range(32):
+        m, s = units[2 + 2 * k], units[3 + 2 * k]
+        assert abs(m / unit - 1) < 0.3, f"bit {k} mark {m / unit:.2f}"
+        bits.append(1 if s / unit > 2 else 0)
+    by = [sum(bits[8 * j + i] << i for i in range(8)) for j in range(4)]
+    assert by[0] ^ by[1] == 0xFF and by[2] ^ by[3] == 0xFF, f"NEC check bytes {by}"
+    return by[0], by[2]
+
+
+@cocotb.test()
+async def test_ir_nec_tx_rx(dut):
+    """NEC remote code (at 10x speed): the TX lane sends a 38 kHz-style carrier, a demodulator model makes the
+    receiver's envelope, the RX lane measures marks and spaces, and the host decodes address and command."""
+    host = await reset(dut)
+    set_in(dut, 4, 4)
+    tx = fw("ir_tx.pe")
+    await host.load(tx, lane=0)
+    await host.cfg(CFG_CLKDIV, 41, lane=0)
+    await host.cfg(CFG_PINCTRL, pinctrl(set_base=1), lane=0)
+    await host.cfg(CFG_PINCTRL2, 1 << 4, lane=0)
+    await host.cfg(CFG_SHIFTCTRL, shiftctrl(out_right=1), lane=0)
+    await host.cfg(CFG_EXECCTRL, tx.execctrl(), lane=0)
+    rx = fw("ir_rx.pe")
+    await host.load(rx, lane=1)
+    await host.cfg(CFG_CLKDIV, 40, lane=1)
+    await host.cfg(CFG_PINCTRL, pinctrl(in_base=2), lane=1)
+    await host.cfg(CFG_PINCTRL2, 2 << 8, lane=1)
+    await host.cfg(CFG_EXECCTRL, rx.execctrl(), lane=1)
+    await host.restart(1)
+    await host.run(1)
+
+    async def demod():
+        last_edge = -10**9
+        t = 0
+        prev = 0
+        while True:
+            await RisingEdge(dut.clk)
+            t += 1
+            oe = int(dut.uio_oe.value) & 2
+            v = (int(dut.uio_out.value) >> 1) & 1 if oe else 0
+            if v and not prev:
+                last_edge = t
+            prev = v
+            set_in(dut, 4, 0 if t - last_edge < 41 * 4 * 3 else 4)
+
+    cocotb.start_soon(demod())
+    await host.restart(0)
+    words = nec_words(0x00, 0x45, 21)
+    await host.run(0)
+    units = []
+
+    async def collect():
+        while len(units) < 67:
+            units.append(await host.pop(timeout=200000, lane=1))
+
+    col = cocotb.start_soon(collect())
+    for w in words:
+        await host.push(w, lane=0)
+    await col
+    assert nec_decode(units) == (0x00, 0x45), f"units {units[:6]}..."
+
+
+def crc8_maxim(data):
+    c = 0
+    for b in data:
+        for _ in range(8):
+            mix = (c ^ b) & 1
+            c >>= 1
+            if mix:
+                c ^= 0x8C
+            b >>= 1
+    return c
+
+
+class OneWireDevice:
+    """1-Wire device model on GPIO0: presence after reset, Read ROM (0x33) returns its 64-bit ROM."""
+
+    US = 62.5
+
+    def __init__(self, dut):
+        self.dut = dut
+        body = [0x28, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06]
+        self.rom = body + [crc8_maxim(body)]
+        self.pull = False
+        self.rx_bits, self.tx_bits = [], []
+        self.resets = 0
+        cocotb.start_soon(self._wire())
+        cocotb.start_soon(self._run())
+
+    def chip_low(self):
+        return int(self.dut.uio_oe.value) & 1
+
+    def bus(self):
+        return 0 if (self.chip_low() or self.pull) else 1
+
+    async def _wire(self):
+        while True:
+            await RisingEdge(self.dut.clk)
+            set_in(self.dut, 1, self.bus())
+
+    async def _run(self):
+        while True:
+            while self.bus() == 1:
+                await RisingEdge(self.dut.clk)
+            if self.tx_bits and self.tx_bits[0] == 0:
+                self.tx_bits.pop(0)
+                self.pull = True
+                await ClockCycles(self.dut.clk, int(30 * self.US))
+                self.pull = False
+                while self.chip_low():
+                    await RisingEdge(self.dut.clk)
+                continue
+            if self.tx_bits:
+                self.tx_bits.pop(0)
+            n = 0
+            while self.chip_low():
+                await RisingEdge(self.dut.clk)
+                n += 1
+            if n > 400 * self.US:
+                self.resets += 1
+                self.rx_bits, self.tx_bits = [], []
+                await ClockCycles(self.dut.clk, int(30 * self.US))
+                self.pull = True
+                await ClockCycles(self.dut.clk, int(120 * self.US))
+                self.pull = False
+            elif not self.tx_bits:
+                self.rx_bits.append(1 if n < 15 * self.US else 0)
+                if len(self.rx_bits) == 8:
+                    cmd = sum(b << i for i, b in enumerate(self.rx_bits))
+                    self.rx_bits = []
+                    if cmd == 0x33:
+                        self.tx_bits = [(b >> i) & 1 for b in self.rom for i in range(8)]
+
+
+@cocotb.test()
+async def test_onewire_read_rom(dut):
+    """1-Wire: reset and presence, Read ROM command, the device's 64-bit ROM read back with a valid CRC-8."""
+    host = await reset(dut)
+    dev = OneWireDevice(dut)
+    prog = fw("onewire.pe")
+    await host.load(prog)
+    await host.cfg(CFG_CLKDIV, 62)
+    await host.cfg(CFG_PINCTRL, pinctrl(out_base=0, set_base=0, in_base=0))
+    await host.cfg(CFG_PINCTRL2, 1 | 1 << 4)
+    await host.cfg(CFG_SHIFTCTRL, shiftctrl(out_right=1, in_right=1))
+    await host.cfg(CFG_EXECCTRL, prog.execctrl())
+    await host.restart()
+    await host.run()
+    lab = prog.labels
+    await host.push(lab["reset"])
+    pres = await host.pop(timeout=50000)
+    assert pres & 0x8000 == 0, "device presence"
+    await host.push(0x33 << 8 | lab["write"])
+    rom = []
+    for _ in range(8):
+        await host.push(lab["read"])
+        rom.append((await host.pop(timeout=50000)) >> 8)
+    assert rom == dev.rom and crc8_maxim(rom[:7]) == rom[7], f"ROM {[hex(b) for b in rom]}"
+
+
+@cocotb.test()
+async def test_logic_analyzer(dut):
+    """Logic analyzer: after a rising edge on the trigger pin, 16 consecutive samples of 8 pins land in the FIFO."""
+    host = await reset(dut)
+    prog = fw("logic_analyzer.pe")
+    await host.load(prog, lane=3)
+    await host.cfg(CFG_CLKDIV, 4, lane=3)
+    await host.cfg(CFG_PINCTRL, pinctrl(in_base=0), lane=3)
+    await host.cfg(CFG_SHIFTCTRL, shiftctrl(in_right=0, autopush=1, push_th=16), lane=3)
+    await host.cfg(CFG_EXECCTRL, prog.execctrl(), lane=3)
+    await host.restart(3)
+    dut.uio_in.value = 0
+    await host.run(3)
+    await ClockCycles(dut.clk, 40)
+    patterns = [0x01, 0x83, 0x45, 0xC7, 0x29, 0xEB, 0x6D, 0xFF, 0x11, 0x33]
+    for p in patterns:
+        dut.uio_in.value = p
+        await ClockCycles(dut.clk, 8)
+    words = [await host.pop(lane=3) for _ in range(8)]
+    samples = [s for w in words for s in (w >> 8, w & 0xFF)]
+    dedup = [s for k, s in enumerate(samples) if k == 0 or s != samples[k - 1]]
+    assert all(c == 2 for c in [samples.count(p) for p in dedup[1:-1]]), f"each 8-clock pattern sampled twice: {[hex(s) for s in samples]}"
+    assert dedup == patterns[:len(dedup)], f"samples {[hex(s) for s in samples]}"
+
+
+# ---------------------------------------------------------------- full-speed USB (12 Mbit/s, 5 clocks per bit)
+
+FS_BIT = 5
+
+
+def usb_crc_start(header_bytes, target=0xFFFF, poly=0x8005):
+    """CRC value to load before SYNC and PID so that the register reads `target` after them."""
+    c = target
+    for b in reversed(byte_bits(header_bytes, True)):
+        fb = c & 1
+        x = c ^ (poly if fb else 0)
+        c = (x >> 1) | ((fb ^ b) << 15)
+    return c
+
+
+async def usb_fs_tx_setup(host, lane=0):
+    prog = fw("usb_fs_tx.pe")
+    await host.load(prog, lane=lane)
+    await host.cfg(CFG_CLKDIV, 1, lane=lane)
+    await host.cfg(CFG_PINCTRL, pinctrl(out_base=0, set_base=0), lane=lane)
+    await host.cfg(CFG_PINCTRL2, 1 | 2 << 4, lane=lane)
+    await host.cfg(CFG_SHIFTCTRL, shiftctrl(out_right=1, autopull=1, pull_th=8), lane=lane)
+    await host.cfg(CFG_LINECTRL, LC_NRZI | LC_DIFF | LC_STUFF_USB, lane=lane)
+    await host.cfg(CFG_CRCPOLY, 0x8005, lane=lane)
+    await host.cfg(CFG_EXECCTRL, prog.execctrl(), lane=lane)
+    return prog
+
+
+async def usb_fs_send(host, pid, data=None, lane=0):
+    await host.cfg(CFG_CRCSRC, (CRCSRC_OUT | CRC_APPEND | CRC_APPEND_INV | 16 << 5) if data is not None else 0, lane=lane)
+    await host.halt(lane)
+    await host.restart(lane)
+    words = [usb_crc_start([0x80, pid]), 0x80, pid] + list(data or [])
+    for w in words[:8]:
+        await host.push(w, lane=lane)
+    await host.run(lane)
+    for w in words[8:]:
+        await host.push(w, lane=lane)
+
+
+@cocotb.test()
+async def test_usb_fs_tx(dut):
+    """Full-speed packets at 5 clocks per bit: DATA with the hardware CRC16, a zero-length DATA1, and an ACK."""
+    assert crc_register_after(byte_bits([0x80, PID_DATA0], True), init=usb_crc_start([0x80, PID_DATA0])) == 0xFFFF
+    host = Host(dut, half=4)
+    await reset(dut)
+    await usb_fs_tx_setup(host)
+    for pid, data in ((PID_DATA0, [0x01, 0x02, 0xFF, 0xFF, 0x80]), (PID_DATA1, []), (PID_ACK, None)):
+        line = usb_line(pid, data)
+        cap = cocotb.start_soon(capture_usb(dut, len(line), bit=FS_BIT))
+        await usb_fs_send(host, pid, data)
+        check_usb_trace(await cap, line, bit=FS_BIT)
+
+
+async def usb_fs_rx_setup(host, lane=0):
+    prog = fw("usb_fs_rx.pe")
+    await host.load(prog, lane=lane)
+    await host.cfg(CFG_CLKDIV, 1, lane=lane)
+    await host.cfg(CFG_PINCTRL, pinctrl(in_base=0), lane=lane)
+    await host.cfg(CFG_SHIFTCTRL, shiftctrl(in_right=1, autopush=1, push_th=8), lane=lane)
+    await host.cfg(CFG_LINECTRL, LC_NRZI | LC_DIFF | LC_STUFF_USB | LC_RCV | FS_BIT << 5 | 1 << 10, lane=lane)
+    await host.cfg(CFG_CRCPOLY, 0x8005, lane=lane)
+    await host.cfg(CFG_CRCSRC, CRCSRC_IN, lane=lane)
+    await host.cfg(CFG_EXECCTRL, prog.execctrl(), lane=lane)
+    await host.restart(lane)
+    await host.run(lane)
+
+
+async def usb_drive_schedule(dut, pid, data, sched):
+    line = usb_line(pid, data)
+    levels = [(lvl, 1 - lvl) for lvl in line] + [(0, 0), (0, 0), (1, 0)]
+    for k, (dp, dm) in enumerate(levels):
+        set_in(dut, 3, dp | dm << 1)
+        await ClockCycles(dut.clk, sched[k % len(sched)])
+
+
+@cocotb.test()
+async def test_usb_fs_rx(dut):
+    """Full-speed receive with clock recovery: exact rate, and a sender 0.8% slow or fast (one bit a clock long or short in
+    25; USB allows 0.25%), resynchronising on every edge; CRC residue 0x800D.
+    (Packets fit the 8-word FIFO: the simulated SPI host cannot drain 12 Mbit/s; longer packets need the fast port.)"""
+    host = Host(dut, half=4)
+    await reset(dut)
+    set_in(dut, 3, 1)
+    await usb_fs_rx_setup(host)
+    for sched in ([5], [5] * 12 + [6] + [5] * 12, [5] * 12 + [4] + [5] * 12):
+        for pid, data in ((PID_DATA0, [0x7E, 0xFF, 0x3F]), (PID_ACK, None), (PID_DATA1, [0xA5])):
+            rx = cocotb.start_soon(usb_receive(host))
+            await usb_drive_schedule(dut, pid, data, sched)
+            got, crc = await rx
+            assert got == usb_packet_bytes(pid, data), f"bits {sched}: received {[hex(b) for b in got]}"
+            if data is not None:
+                assert crc == 0x800D, f"bits {sched}: CRC residue {crc:#06x}"
+            await ClockCycles(dut.clk, 40)
+    assert not (await host.status()) & ST_STUFF_ERR
+

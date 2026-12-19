@@ -1,0 +1,17 @@
+; WS2812 / NeoPixel LED driver. 15 ticks per bit at clkdiv 5 (60 MHz): a 0 is 5 ticks high and
+; 10 low (0.42 / 0.83 us), a 1 is 10 high and 5 low, 1.25 us per bit.
+; Pin: DIN on side_base = set_base, side_n = 1, set_count = 1. SHIFTCTRL: out left, autopull at 8.
+; The host pushes the colour bytes (G, R, B per LED) in bits 15:8. When the FIFO runs dry the
+; line stays low, which latches the LEDs after 50 us.
+.side_set 1
+    set pindirs, 1 side 0
+.wrap_target
+bit:
+    out x, 1 side 0 [4]
+    jmp !x zero side 1 [1]
+    nop side 1 [6]
+    jmp bit side 1
+zero:
+    nop side 1 [2]
+    nop side 0 [4]
+.wrap

@@ -1,0 +1,10 @@
+; Logic analyzer: waits for a rising edge on in pin 0 (the trigger), then samples 8 pins from
+; in_base every tick, two samples per FIFO word. Pins: in_base = first pin sampled.
+; SHIFTCTRL: in left, autopush at 16. With the SPI host the first 16 samples after the trigger are
+; contiguous (the FIFO holds them); with the fast port draining the FIFO it can run continuously at
+; up to about 3 M samples/s.
+    wait 0 pin 0
+    wait 1 pin 0
+.wrap_target
+    in pins, 8
+.wrap

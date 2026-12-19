@@ -1,0 +1,24 @@
+; DMX512 transmitter: 250 kbaud 8N2 with break and mark-after-break. 8 ticks per bit: clkdiv 30
+; at 60 MHz. Pin: TX = out_base = set_base (to an RS-485 driver). SHIFTCTRL: out right.
+; The host pushes (slot << 1) | b, b = 1 to send a break (96 us) and mark-after-break (12 us) first,
+; so a packet is (start code << 1) | 1 followed by up to 512 slots (data << 1).
+    set pindirs, 1
+    set pins, 1
+.wrap_target
+    pull block
+    out y, 1
+    jmp !y slot
+    set x, 23
+    set pins, 0
+brk:
+    nop [6]
+    jmp x-- brk
+    set pins, 1 [23]
+slot:
+    set x, 7
+    set pins, 0 [7]
+bits:
+    out pins, 1 [6]
+    jmp x-- bits
+    set pins, 1 [15]
+.wrap

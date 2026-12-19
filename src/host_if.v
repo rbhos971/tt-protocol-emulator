@@ -15,6 +15,9 @@ module host_if (
     output reg [3:0] cfg_addr,
     output reg fp_we,
     output reg [3:0] fp_cfg,
+    output reg [7:0] hirq_set,
+    output reg [7:0] hirq_clr,
+    input wire [7:0] irq_flags,
     output reg [15:0] cfg_wdata,
     output reg txf_push,
     output reg [15:0] txf_wdata,
@@ -84,6 +87,8 @@ module host_if (
       cfg_addr <= 4'd0;
       fp_we <= 1'b0;
       fp_cfg <= 4'd0;
+      hirq_set <= 8'd0;
+      hirq_clr <= 8'd0;
       cfg_wdata <= 16'd0;
       txf_push <= 1'b0;
       txf_wdata <= 16'd0;
@@ -105,6 +110,8 @@ module host_if (
     end else begin
       restart <= 4'd0;
       fp_we <= 1'b0;
+      hirq_set <= 8'd0;
+      hirq_clr <= 8'd0;
       cfg_we <= 1'b0;
       txf_push <= 1'b0;
       rxf_pop <= 1'b0;
@@ -137,7 +144,7 @@ module host_if (
                   resp <= rxf_empty[nb_lane] ? 16'd0 : rx_word;
                   rxf_pop <= ~rxf_empty[nb_lane];
                 end
-                8'h60: resp <= {status, 8'd0};
+                8'h60: resp <= {status, irq_flags};
                 default: ;
               endcase
             end
@@ -163,6 +170,8 @@ module host_if (
                   fp_we <= 1'b1;
                   fp_cfg <= nb[3:0];
                 end
+                8'h84: hirq_set <= nb;
+                8'h85: hirq_clr <= nb;
                 default: ;
               endcase
             end

@@ -44,6 +44,8 @@ CRC_APPEND = 1 << 3
 CRC_APPEND_INV = 1 << 4
 
 LC_MAN = 1 << 4
+LC_RCV = 1 << 15
+MON_EN = 1 << 11
 
 FP_ON = 8
 FP_POP = 4
@@ -114,6 +116,16 @@ class ProtoEmu:
 
     def fast_off(self):
         self.xfer([0x83, 0])
+
+    # shared flags (irq / wait irq)
+    def irq_set(self, mask):
+        self.xfer([0x84, mask & 0xFF])
+
+    def irq_clear(self, mask):
+        self.xfer([0x85, mask & 0xFF])
+
+    def flags(self):
+        return self.xfer([0x60, 0, 0, 0, 0])[4]
 
     def status(self, lane=0):
         return self.xfer([self._cmd(0x60, lane), 0, 0, 0])[3]
@@ -487,3 +499,25 @@ class FastPortPio:
             self.sm_push.active(0)
             self.sm_pop.active(1)
         return self.sm_pop.get() & 0xFFFF
+
+
+def usb_crc_start(header_bytes, target=0xFFFF, poly=0x8005):
+    """Full-speed USB TX (usb_fs_tx.pe): the CRC value to load so it reads `target` after SYNC and PID."""
+    bits = [(b >> i) & 1 for b in header_bytes for i in range(8)]
+    c = target
+    for b in reversed(bits):
+        fb = c & 1
+        x = c ^ (poly if fb else 0)
+        c = (x >> 1) | ((fb ^ b) << 15)
+    return c
+
+
+def can_frame_words(ident, data, rtr=0):
+    """can_tx.pe: the words to push for one CAN 2.0A frame (discard count, then 15 bits per word)."""
+    bits = [0] + [(ident >> i) & 1 for i in range(10, -1, -1)] + [rtr, 0, 0]
+    bits += [(len(data) >> i) & 1 for i in range(3, -1, -1)]
+    for b in data:
+        bits += [(b >> i) & 1 for i in range(7, -1, -1)]
+    d = (15 - len(bits) % 15) % 15
+    bits = [0] * d + bits
+    return [d] + [int("".join(map(str, bits[i:i + 15])), 2) << 1 for i in range(0, len(bits), 15)]

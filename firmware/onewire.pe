@@ -1,0 +1,51 @@
+; 1-Wire controller, open drain (pin stays 0, pulled low by making it an output). 1 us per tick:
+; clkdiv 60 at 60 MHz. Pin: DQ = out_base = set_base = in_base, out/set count 1.
+; SHIFTCTRL: out right, in right. Host pushes (data << 8) | handler, handler = reset, write or read:
+;   reset: 496 us low, pushes the presence bit in bit 15 (0 = a device answered)
+;   write: sends data (8 bits, LSB first)
+;   read:  reads 8 bits, pushes the byte in bits 15:8
+    set pins, 0
+.wrap_target
+idle:
+    pull block
+    out pc, 8
+.wrap
+
+reset:
+    set pindirs, 1
+    set x, 14
+rlow:
+    nop [31]
+    jmp x-- rlow
+    set pindirs, 0 [31]
+    nop [31]
+    nop [5]
+    in pins, 1
+    set x, 12
+rhigh:
+    nop [31]
+    jmp x-- rhigh
+    push block
+    jmp idle
+
+write:
+    mov osr, ~osr
+    set y, 7
+wbit:
+    set pindirs, 1 [5]
+    out pindirs, 1 [26]
+    nop [26]
+    set pindirs, 0 [9]
+    jmp y-- wbit
+    jmp idle
+
+read:
+    set y, 7
+rbit:
+    set pindirs, 1 [1]
+    set pindirs, 0 [10]
+    in pins, 1 [31]
+    nop [23]
+    jmp y-- rbit
+    push block
+    jmp idle

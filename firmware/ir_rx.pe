@@ -1,0 +1,28 @@
+; Infrared receiver: measures marks and spaces from a demodulating IR receiver (output low during
+; a burst). Pin: RX = in_base = jmp_pin. Each mark and each space is pushed as its length in units
+; of 2 ticks, starting with a mark; a space longer than 65535 units ends the frame and pushes 0.
+; The host decodes the protocol (NEC: 9 ms mark, 4.5 ms space, then 32 bits).
+.wrap_target
+    wait 1 pin 0
+    wait 0 pin 0
+mark:
+    mov x, ~null
+mloop:
+    jmp pin mend
+    jmp x-- mloop
+mend:
+    mov isr, ~x
+    push block
+    mov x, ~null
+sloop:
+    jmp pin shigh
+    jmp send
+shigh:
+    jmp x-- sloop
+    mov isr, null
+    push block
+.wrap
+send:
+    mov isr, ~x
+    push block
+    jmp mark
