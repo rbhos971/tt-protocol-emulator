@@ -128,7 +128,7 @@ module tt_um_rbhos971_protoemu (
     for (i = 0; i < 4; i = i + 1) begin : g_lane
       wire sel = (hlane == i);
       wire fsel = (fp_lane == i);
-      pe_core u_core (
+      pe_core #(.RCV(i < 2)) u_core (
           .clk(clk),
           .rst_n(rst_n),
           .run(run[i]),

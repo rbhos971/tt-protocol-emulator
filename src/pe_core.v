@@ -1,6 +1,8 @@
 `default_nettype none
 
-module pe_core (
+module pe_core #(
+    parameter RCV = 1
+) (
     input wire clk,
     input wire rst_n,
     input wire run,
@@ -65,8 +67,8 @@ module pe_core (
   wire lc_man = linectrl[4];
   wire [4:0] man_half = linectrl[9:5];
   wire [4:0] man_hold = linectrl[14:10];
-  wire lc_rcv = linectrl[15];
-  wire mon_en = pinctrl2[11];
+  wire lc_rcv = (RCV != 0) && linectrl[15];
+  wire mon_en = (RCV != 0) && pinctrl2[11];
   wire lc_on = lc_nrzi || lc_diff || (lc_stuff != 2'd0) || lc_man;
   wire tx_stuff_due = (lc_stuff == 2'd1) ? (tx_run == 3'd6) : (lc_stuff == 2'd2) ? (tx_run == 3'd5) : 1'b0;
   wire tx_stuff_bit = (lc_stuff == 2'd2) ? ~tx_last : 1'b0;
