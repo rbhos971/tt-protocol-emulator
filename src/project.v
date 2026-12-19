@@ -30,6 +30,18 @@ module tt_um_rbhos971_protoemu (
   wire [1:0] fp_lane;
   wire fp_active;
   wire [4:0] fp_uo;
+  wire [7:0] hirq_set;
+  wire [7:0] hirq_clr;
+  reg [7:0] irq_flags;
+  wire [31:0] lane_irq_set;
+  wire [31:0] lane_irq_clr;
+  wire [7:0] irq_set_all = lane_irq_set[7:0] | lane_irq_set[15:8] | lane_irq_set[23:16] | lane_irq_set[31:24] | hirq_set;
+  wire [7:0] irq_clr_all = lane_irq_clr[7:0] | lane_irq_clr[15:8] | lane_irq_clr[23:16] | lane_irq_clr[31:24] | hirq_clr;
+
+  always @(posedge clk) begin
+    if (!rst_n) irq_flags <= 8'd0;
+    else irq_flags <= (irq_flags & ~irq_clr_all) | irq_set_all;
+  end
   wire [15:0] cfg_wdata;
   wire txf_push;
   wire [15:0] txf_wdata;
@@ -74,6 +86,9 @@ module tt_um_rbhos971_protoemu (
       .cfg_addr(cfg_addr),
       .fp_we(fp_we),
       .fp_cfg(fp_cfg),
+      .hirq_set(hirq_set),
+      .hirq_clr(hirq_clr),
+      .irq_flags(irq_flags),
       .cfg_wdata(cfg_wdata),
       .txf_push(txf_push),
       .txf_wdata(txf_wdata),
@@ -113,7 +128,7 @@ module tt_um_rbhos971_protoemu (
     for (i = 0; i < 4; i = i + 1) begin : g_lane
       wire sel = (hlane == i);
       wire fsel = (fp_lane == i);
-      pe_core u_core (
+      pe_core #(.RCV(i < 2)) u_core (
           .clk(clk),
           .rst_n(rst_n),
           .run(run[i]),
@@ -133,6 +148,9 @@ module tt_um_rbhos971_protoemu (
           .rxf_full(rxf_full[i]),
           .rxf_empty(rxf_empty[i]),
           .pins_in(pin_s2),
+          .irq_in(irq_flags),
+          .irq_set(lane_irq_set[i*8 +: 8]),
+          .irq_clr(lane_irq_clr[i*8 +: 8]),
           .pins_out(lane_out[i*8 +: 8]),
           .pins_oe(lane_oe[i*8 +: 8]),
           .stuff_err_o(stuff_err[i])

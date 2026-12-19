@@ -1,0 +1,146 @@
+; I2C target (device emulation) with clock stretching; the host decides what the device does.
+; Open drain: pins stay 0, a line is pulled low by making it an output. Put SDA and SCL on the two
+; highest pins read: in_base = SDA, SCL = SDA + 1 (e.g. GPIO6 and GPIO7), so `mov x, pins` reads only
+; them. out group = SDA (out_count 1), set group = SCL (set_count 1), jmp_pin = SCL.
+; SHIFTCTRL: in left, out left, no autopull/autopush, autopull threshold 8. Any clock divider; the
+; lane only polls the bus, so clkdiv 1 reacts fastest.
+; Pushes to the host: 0x100 | byte after a START (address and R/W bit), the byte for every data byte
+; written, 0x300 when the controller reads a byte, 0x200 on a STOP. The lane holds SCL low (clock
+; stretching) until the host answers: after an address, 0 = ACK and receive, 1 = ACK and send,
+; anything else = NACK; after 0x300, the byte to send in bits 15:8.
+.wrap_target
+idle:
+    mov pindirs, null
+    set pindirs, 0
+    wait 1 pin 0
+    wait 0 pin 0
+    jmp pin start
+.wrap
+start:
+    mov isr, null
+    mov osr, null
+abit:
+    wait 0 pin 1
+    wait 1 pin 1
+    mov x, pins
+    in x, 1
+ahold:
+    jmp pin ahi
+    out null, 1
+    jmp !osre abit
+    set pindirs, 1
+    mov x, isr
+    set y, 1
+    mov isr, y
+    in x, 8
+    push block
+    pull block
+    mov y, osr
+    jmp !y ackw
+    set x, 1
+    jmp x!=y nack
+    mov pindirs, ~null
+    set pindirs, 0
+    wait 1 pin 1
+    wait 0 pin 1
+rbyte:
+    set pindirs, 1
+    mov pindirs, null
+    set y, 3
+    mov isr, y
+    in null, 8
+    push block
+    pull block
+    mov osr, ~osr
+tbit:
+    out pindirs, 1
+    set pindirs, 0
+    wait 1 pin 1
+    wait 0 pin 1
+    jmp !osre tbit
+    mov pindirs, null
+    wait 1 pin 1
+    mov x, pins
+    wait 0 pin 1
+    set y, 2
+    jmp x!=y rdone
+    jmp rbyte
+rdone:
+    wait 1 pin 1
+    mov x, pins
+rhold:
+    jmp pin rhi
+    jmp rdone
+rhi:
+    mov y, pins
+    jmp x!=y rev
+    jmp rhold
+rev:
+    set x, 2
+    jmp x!=y rev1
+    jmp start
+rev1:
+    set x, 3
+    jmp x!=y rdone
+    jmp stop
+nack:
+    set pindirs, 0
+    wait 1 pin 1
+    wait 0 pin 1
+    jmp idle
+ackw:
+    mov pindirs, ~null
+    set pindirs, 0
+    wait 1 pin 1
+    wait 0 pin 1
+    mov pindirs, null
+wbyte:
+    mov isr, null
+    mov osr, null
+dbit:
+    wait 0 pin 1
+    wait 1 pin 1
+    mov x, pins
+    in x, 1
+dhold:
+    jmp pin dhi
+    out null, 1
+    jmp !osre dbit
+    set pindirs, 1
+    push block
+    mov pindirs, ~null
+    set pindirs, 0
+    wait 1 pin 1
+    wait 0 pin 1
+    mov pindirs, null
+    jmp wbyte
+dhi:
+    mov y, pins
+    jmp x!=y dev
+    jmp dhold
+dev:
+    set x, 2
+    jmp x!=y dev1
+    jmp start
+dev1:
+    set x, 3
+    jmp x!=y dhold
+    jmp stop
+ahi:
+    mov y, pins
+    jmp x!=y aev
+    jmp ahold
+aev:
+    set x, 2
+    jmp x!=y aev1
+    jmp start
+aev1:
+    set x, 3
+    jmp x!=y ahold
+stop:
+    mov isr, null
+    set x, 2
+    in x, 2
+    in null, 8
+    push block
+    jmp idle

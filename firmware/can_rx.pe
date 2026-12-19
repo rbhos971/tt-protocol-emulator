@@ -1,0 +1,47 @@
+; CAN 2.0A receiver: hardware clock recovery and destuffing, CRC-15 check, sends the ACK.
+; Same bit timing as can_tx.pe. Pins: RXD on in_base, TXD on set_base (driven only for the ACK,
+; so this lane must have a lower number than a transmit lane on the same TXD pin).
+; SHIFTCTRL: in left, no autopush. LINECTRL as can_tx.pe. CRCPOLY = 0x4599 << 1, CRCSRC = in.
+; Per frame it pushes: {SOF, ID[10:0], RTR, IDE, r0} (15 bits), DLC, one word per data byte,
+; the CRC residue (0 = good) and the status (bit 0: stuff error).
+.wrap_target
+    set pindirs, 0
+    wait 1 pin 0
+    set coder, 2
+    mov crc, null
+    mov isr, null
+    set y, 14
+hdr:
+    in pins, 1
+    jmp y-- hdr
+    push block
+    set y, 3
+dlc:
+    in pins, 1
+    jmp y-- dlc
+    mov x, isr
+    push block
+    jmp !x crc15
+    jmp x-- byte
+byte:
+    set y, 7
+bits:
+    in pins, 1
+    jmp y-- bits
+    push block
+    jmp x-- byte
+crc15:
+    set y, 14
+crcb:
+    in pins, 1
+    jmp y-- crcb
+    mov x, crc
+    in pins, 1
+    set pins, 0 [2]
+    set pindirs, 1 [19]
+    set pindirs, 0
+    mov isr, x
+    push block
+    mov isr, status
+    push block
+.wrap

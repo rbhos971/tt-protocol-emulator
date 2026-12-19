@@ -1,0 +1,44 @@
+; SPI target (device emulation), mode 0, MSB first, with chip select.
+; Pins: MOSI = in_base, SCK = in_base + 1, CS = in_base + 2, and these must be the top three pins
+; (GPIO5, 6, 7) so `mov y, pins` reads only them. MISO = out_base = set_base (out/set count 1).
+; SHIFTCTRL: out left, in left, autopush at 8, no autopull, autopull threshold 8.
+; Every byte received goes to the RX FIFO (autopush); 0x100 marks the end of a transaction (CS high).
+; MISO sends the bytes the host pushed (in bits 15:8), one per byte received, 0xFF when the TX FIFO
+; is empty; MISO is released while CS is high. The host pushes a transaction's reply bytes before
+; CS goes low. Polling SCK, the lane keeps up with SCK up to about clk / 60 (1 MHz at 60 MHz).
+    mov x, ~null
+.wrap_target
+idle:
+    set pindirs, 0
+    mov isr, null
+    wait 1 pin 2
+    wait 0 pin 2
+    set pindirs, 1
+    pull noblock
+    out pins, 1
+rise:
+    mov y, pins
+    jmp !y rise
+    jmp y-- r1
+r1:
+    jmp !y rise
+    jmp y-- r2
+r2:
+    jmp !y edge
+    jmp y-- r3
+r3:
+    jmp !y edge
+    mov isr, null
+    set y, 1
+    in y, 1
+    in null, 8
+    jmp idle
+edge:
+    in pins, 1
+    wait 0 pin 1
+    jmp !osre more
+    pull noblock
+more:
+    out pins, 1
+    jmp rise
+.wrap

@@ -3,7 +3,7 @@ project:
   title:        "Programmable Protocol Emulator"      # Project title
   author:       "Rohan Bhosale"      # Your name
   discord:      ""      # Your discord username, for communication and automatically assigning you a Tapeout role (optional)
-  description:  "Programmable bit-bang protocol emulator (v5.9: four lanes, guaranteed 60 MHz, CRC-32, NRZI/bit-stuffing/Manchester, fast host port; UART/SPI/I2C, low-speed USB and 10BASE-T firmware)"      # One line description of what your project does
+  description:  "Programmable bit-bang protocol emulator (v6: four lanes, guaranteed 60 MHz, CRC-32, clock recovery, shared flags, fast host port; UART, SPI, I2C, CAN, USB LS/FS, 10BASE-T, 1-Wire, DMX, IR, WS2812 firmware)"      # One line description of what your project does
   language:     "Verilog" # other examples include SystemVerilog, Amaranth, VHDL, etc
   clock_hz:     60000000       # Clock frequency in Hz (or 0 if not applicable)
 

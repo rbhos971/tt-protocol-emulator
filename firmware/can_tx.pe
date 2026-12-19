@@ -1,0 +1,57 @@
+; CAN 2.0A transmitter with arbitration, bit stuffing, CRC-15 and ACK check.
+; Bit time = 20 ticks (CLKDIV = clk / (20 x bit rate), e.g. 3 for 1 Mbit/s at 60 MHz).
+; Pins: TXD on out_base = set_base (1 = recessive), RXD on in_base.
+; SHIFTCTRL: out left, autopull at 15. LINECTRL: CAN stuffing | clock recovery (bit 15) |
+; 20 << 5 (bit period) | 14 << 10 (sample point). PINCTRL2: bus monitor (bit 11).
+; CRCPOLY = 0x4599 << 1, CRCSRC = out | append | 15 << 5: the CRC-15 follows the data by itself.
+; Per frame the host pushes a discard count d (0..14), then the frame bits from SOF to the last
+; data bit, 15 per word in bits 15:1, with the first word holding 15 - d bits (at most 7 words, so
+; the host halts the lane, queues the whole frame, then runs it). The lane pushes one
+; result word: 0 = sent and acknowledged, 0xFFFF = no ACK, 1..7 = status at the error (bit 2: lost
+; arbitration or bit error, bit 0: stuff error); after an error the host restarts the lane.
+; Before the SOF it waits for 11 recessive bits (bus idle), as CAN requires.
+    set pins, 1
+    set pindirs, 1
+idle:
+    pull block
+    mov y, osr
+    pull block
+skip:
+    jmp !y go
+    out null, 1
+    jmp y-- skip
+go:
+    set x, 10
+idlebit:
+    jmp pin rec
+    jmp go
+rec:
+    set y, 0 [17]
+    jmp x-- idlebit
+    set coder, 2
+    mov crc, null
+bit:
+    out pins, 1 [15]
+    mov x, status
+    jmp !x ok
+    set pins, 1
+    mov isr, x
+    push block
+park:
+    jmp park
+ok:
+    jmp !osre bit [1]
+    set pins, 1 [19]
+    set pins, 1 [13]
+    jmp pin noack
+    mov isr, null
+    jmp tail
+noack:
+    mov isr, ~null
+tail:
+    set y, 10
+wait11:
+    set x, 0 [18]
+    jmp y-- wait11
+    push block
+    jmp idle

@@ -1,0 +1,20 @@
+; Infrared transmitter for pulse-distance codes (NEC, Samsung, Sony, ...). 4 ticks per carrier
+; cycle: clkdiv = clk / (4 x carrier), e.g. 395 for 38 kHz at 60 MHz. Pin: IR LED on set_base.
+; SHIFTCTRL: out right. Each word the host pushes is (cycles - 1) << 1 | mark: a mark sends
+; that many carrier cycles (50% duty), a space keeps the LED off for that long.
+    set pindirs, 1
+.wrap_target
+top:
+    pull block
+    out y, 1
+    out x, 15
+    jmp !y space
+mark:
+    set pins, 1 [1]
+    set pins, 0
+    jmp x-- mark
+.wrap
+space:
+    nop [2]
+    jmp x-- space
+    jmp top

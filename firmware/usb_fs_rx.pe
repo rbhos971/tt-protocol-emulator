@@ -1,0 +1,26 @@
+; Full-speed USB (12 Mbit/s) packet receiver: hardware clock recovery, NRZI decoding, destuffing and
+; end-of-packet (SE0) detection. clkdiv 1 at 60 MHz.
+; D+ = in_base (GPIO0), D- = in_base + 1 (GPIO1). LINECTRL = NRZI | differential (watch D- for SE0) |
+; USB stuffing | clock recovery (bit 15) | 5 << 5 (bit period) | 1 << 10 (sample point: 1 tick after
+; the edge is seen, which is about 60% into the bit given the 2-clock input synchronizer).
+; SHIFTCTRL: shift in right, autopush at 8. CRCPOLY = 0x8005, CRCSRC = in.
+; Pushes every byte of the packet (SYNC, PID, data, CRC) as byte << 8, then 0xFFFF at EOP, then the
+; CRC register: for a good data packet it ends at the USB residue 0x800D.
+; `set coder` while the line idles at J clears the decoder; it then starts at the first SYNC edge.
+.wrap_target
+    wait 1 pin 0
+    set coder, 3
+    set y, 15
+hdr:
+    in pins, 1
+    jmp y-- hdr
+    mov crc, ~null
+body:
+    in pins, 1
+    mov x, status
+    jmp !x body
+    mov isr, ~null
+    push block
+    mov isr, crc
+    push block
+.wrap

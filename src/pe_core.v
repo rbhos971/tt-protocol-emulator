@@ -1,6 +1,8 @@
 `default_nettype none
 
-module pe_core (
+module pe_core #(
+    parameter RCV = 1
+) (
     input wire clk,
     input wire rst_n,
     input wire run,
@@ -20,6 +22,9 @@ module pe_core (
     output wire rxf_full,
     output wire rxf_empty,
     input wire [7:0] pins_in,
+    input wire [7:0] irq_in,
+    output reg [7:0] irq_set,
+    output reg [7:0] irq_clr,
     output reg [7:0] pins_out,
     output reg [7:0] pins_oe,
     output wire stuff_err_o
@@ -33,7 +38,7 @@ module pe_core (
   reg [15:0] crcpoly;
   reg [15:0] crcpolylo;
   reg [10:0] crcsrc;
-  reg [14:0] linectrl;
+  reg [15:0] linectrl;
 
   wire [2:0] out_base = pinctrl[2:0];
   wire [2:0] set_base = pinctrl[5:3];
@@ -62,6 +67,15 @@ module pe_core (
   wire lc_man = linectrl[4];
   wire [4:0] man_half = linectrl[9:5];
   wire [4:0] man_hold = linectrl[14:10];
+  reg [7:0] irq_q;
+  wire [7:0] irq_v = irq_q;
+  always @(posedge clk) begin
+    if (!rst_n) irq_q <= 8'd0;
+    else irq_q <= irq_in & ~irq_clr;
+  end
+
+  wire lc_rcv = (RCV != 0) && linectrl[15];
+  wire mon_en = (RCV != 0) && pinctrl2[11];
   wire lc_on = lc_nrzi || lc_diff || (lc_stuff != 2'd0) || lc_man;
   wire tx_stuff_due = (lc_stuff == 2'd1) ? (tx_run == 3'd6) : (lc_stuff == 2'd2) ? (tx_run == 3'd5) : 1'b0;
   wire tx_stuff_bit = (lc_stuff == 2'd2) ? ~tx_last : 1'b0;
@@ -258,6 +272,8 @@ module pe_core (
   reg [4:0] man_tcnt_n;
   reg man_take;
   reg man_clear;
+  reg rc_take;
+  reg err_clear;
   reg coded;
   reg raw;
   reg line;
@@ -303,6 +319,10 @@ module pe_core (
     man_tcnt_n = man_tcnt;
     man_take = 1'b0;
     man_clear = 1'b0;
+    rc_take = 1'b0;
+    err_clear = 1'b0;
+    irq_set = 8'd0;
+    irq_clr = 8'd0;
     coded = 1'b0;
     raw = 1'b0;
     line = 1'b0;
@@ -328,8 +348,13 @@ module pe_core (
             if (instr[10:8] == 3'd4) y_n = y - 16'd1;
           end
           3'd1: begin
-            src = rpins(pins_in, in_base);
-            stall = (src[{1'b0, arg[2:0]}] != arg[7]);
+            if (arg[6:5] == 2'd1) begin
+              stall = (irq_v[arg[2:0]] != arg[7]);
+              if (arg[7]) irq_clr[arg[2:0]] = 1'b1;
+            end else begin
+              src = rpins(pins_in, in_base);
+              stall = (src[{1'b0, arg[2:0]}] != arg[7]);
+            end
           end
           3'd2: begin
             coded = lc_on && (arg[7:5] == 3'd0) && (nbits == 5'd1);
@@ -342,7 +367,12 @@ module pe_core (
               default: src = 16'd0;
             endcase
             data = src & nmask(nbits);
-            if (coded && lc_man) begin
+            if (coded && lc_rcv) begin
+              raw = rc_bit;
+              data = {15'd0, rc_bit};
+              if (rc_valid) rc_take = 1'b1;
+              else if (!rc_eop) stall = 1'b1;
+            end else if (coded && lc_man) begin
               raw = man_bit;
               data = {15'd0, man_bit};
               if (man_valid) man_take = 1'b1;
@@ -363,11 +393,11 @@ module pe_core (
             else isr_n = (isr << nbits) | data;
             cnt_sum = {1'b0, isr_cnt} + {1'b0, nbits};
             isc_n = (cnt_sum > 6'd16) ? 5'd16 : cnt_sum[4:0];
-            if (coded && lc_man && !man_valid) begin
+            if (coded && ((lc_man && !man_valid) || (lc_rcv && !rc_valid))) begin
               isr_n = isr;
               isc_n = isr_cnt;
               crc_feed = 1'b0;
-            end else if (coded && !lc_man && rx_stuff_due) begin
+            end else if (coded && !lc_man && !lc_rcv && rx_stuff_due) begin
               if (raw != rx_stuff_bit) stuff_err_n = 1'b1;
               isr_n = isr;
               isc_n = isr_cnt;
@@ -468,7 +498,7 @@ module pe_core (
               3'd3: src = isr;
               3'd4: src = osr;
               3'd6: src = (arg[4:3] == 2'd3) ? crc[15:0] : crc[31:16];
-              3'd7: src = {14'd0, man_eof, stuff_err};
+              3'd7: src = {13'd0, mon_err, man_eof | rc_eop, stuff_err | rc_serr};
               default: src = 16'd0;
             endcase
             if (arg[2:0] == 3'd6 && crc_pend) stall = 1'b1;
@@ -502,7 +532,10 @@ module pe_core (
                 rx_last_n = 1'b0;
                 tx_run_n = 3'd0;
                 rx_run_n = 3'd0;
-                if (arg[1]) stuff_err_n = 1'b0;
+                if (arg[1]) begin
+                  stuff_err_n = 1'b0;
+                  err_clear = 1'b1;
+                end
                 man_clear = 1'b1;
                 man_tcnt_n = 5'd0;
               end
@@ -510,9 +543,15 @@ module pe_core (
               default: ;
             endcase
           end
+          3'd7: begin
+            if (arg[6]) irq_clr[arg[2:0]] = 1'b1;
+            else irq_set[arg[2:0]] = 1'b1;
+          end
           default: ;
         endcase
         if (stall) begin
+          irq_set = 8'd0;
+          irq_clr = 8'd0;
           x_n = x;
           y_n = y;
           isr_n = isr;
@@ -534,6 +573,8 @@ module pe_core (
           man_tcnt_n = man_tcnt;
           man_take = 1'b0;
           man_clear = 1'b0;
+          rc_take = 1'b0;
+          err_clear = 1'b0;
           app_used_n = app_used;
           app_rem_n = app_rem;
           app_sr_n = app_sr;
@@ -598,6 +639,73 @@ module pe_core (
   wire man_in = pins_in[in_base];
   reg man_seen;
 
+  reg [4:0] rc_ph;
+  reg rc_edge;
+  reg rc_nprev;
+  reg [2:0] rc_run;
+  reg rc_last;
+  reg rc_bit;
+  reg rc_valid;
+  reg rc_serr;
+  reg mon_err;
+  reg rc_eop;
+  reg rc_armed;
+  wire rc_dm = pins_in[in_base + 3'd1];
+  wire rc_e = (man_in != rc_edge);
+  wire [4:0] rc_inc = rc_ph + 5'd1;
+  wire [4:0] rc_phc = rc_e ? 5'd0 : ((rc_inc >= man_half) ? 5'd0 : rc_inc);
+  wire rc_samp = lc_rcv && tick && run && (rc_armed || rc_e) && (rc_phc == man_hold);
+  wire rc_rb = lc_nrzi ? (man_in == rc_nprev) : man_in;
+  wire rc_due = (lc_stuff == 2'd1) ? (rc_run == 3'd6) : (lc_stuff == 2'd2) ? (rc_run == 3'd5) : 1'b0;
+  wire rc_sbit = (lc_stuff == 2'd2) ? ~rc_last : 1'b0;
+  wire tx_pin = pins_out[out_base];
+
+  always @(posedge clk) begin
+    if (!rst_n || restart || man_clear) begin
+      if (!rst_n || restart) begin
+        rc_ph <= 5'd0;
+        rc_edge <= man_in;
+      end else if (lc_rcv && tick && run) begin
+        rc_edge <= man_in;
+        rc_ph <= rc_phc;
+      end
+      rc_eop <= 1'b0;
+      rc_armed <= 1'b0;
+      rc_nprev <= (!rst_n || restart) ? 1'b0 : rx_prev_n;
+      rc_run <= 3'd0;
+      rc_last <= 1'b0;
+      rc_valid <= 1'b0;
+      rc_bit <= 1'b0;
+      if (!rst_n || restart || err_clear) begin
+        rc_serr <= 1'b0;
+        mon_err <= 1'b0;
+      end
+    end else begin
+      if (lc_rcv && tick && run) begin
+        rc_edge <= man_in;
+        rc_ph <= rc_phc;
+        if (rc_e) rc_armed <= 1'b1;
+      end
+      if (rc_take) rc_valid <= 1'b0;
+      if (rc_samp && lc_diff && !man_in && !rc_dm) begin
+        rc_eop <= 1'b1;
+      end else if (rc_samp) begin
+        rc_nprev <= man_in;
+        rc_last <= rc_rb;
+        if (mon_en && man_in != tx_pin) mon_err <= 1'b1;
+        if (rc_due) begin
+          if (rc_rb != rc_sbit) rc_serr <= 1'b1;
+          rc_run <= (lc_stuff == 2'd1) ? {2'd0, rc_rb} : 3'd1;
+        end else begin
+          if (lc_stuff == 2'd1) rc_run <= rc_rb ? rc_run + 3'd1 : 3'd0;
+          else rc_run <= (rc_run == 3'd0 || rc_rb != rc_last) ? 3'd1 : rc_run + 3'd1;
+          rc_bit <= rc_rb;
+          rc_valid <= 1'b1;
+        end
+      end
+    end
+  end
+
   always @(posedge clk) begin
     if (!rst_n || restart || man_clear) begin
       man_prev <= man_in;
@@ -635,7 +743,7 @@ module pe_core (
       crcpoly <= 16'd0;
       crcpolylo <= 16'd0;
       crcsrc <= 11'd0;
-      linectrl <= 15'd0;
+      linectrl <= 16'd0;
     end else if (cfg_we) begin
       case (cfg_addr)
         4'd0: clkdiv <= cfg_wdata;
@@ -645,7 +753,7 @@ module pe_core (
         4'd4: pinctrl2 <= cfg_wdata;
         4'd5: crcpoly <= cfg_wdata;
         4'd6: crcsrc <= cfg_wdata[10:0];
-        4'd7: linectrl <= cfg_wdata[14:0];
+        4'd7: linectrl <= cfg_wdata;
         4'd8: crcpolylo <= cfg_wdata;
         default: ;
       endcase
@@ -727,6 +835,6 @@ module pe_core (
     end
   end
 
-  wire _unused = &{rxf_one, pinctrl[15:14], shiftctrl[15:14], pinctrl2[15:11], 1'b0};
+  wire _unused = &{rxf_one, pinctrl[15:14], shiftctrl[15:14], pinctrl2[15:12], 1'b0};
 
 endmodule

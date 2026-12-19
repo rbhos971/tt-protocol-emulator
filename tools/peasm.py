@@ -3,7 +3,7 @@
 import re
 import sys
 
-OPS = {"jmp": 0, "wait": 1, "in": 2, "out": 3, "push": 4, "pull": 4, "mov": 5, "set": 6, "nop": 7}
+OPS = {"jmp": 0, "wait": 1, "in": 2, "out": 3, "push": 4, "pull": 4, "mov": 5, "set": 6, "irq": 7, "nop": 7}
 JMP_COND = {"": 0, "!x": 1, "x--": 2, "!y": 3, "y--": 4, "pin": 5, "!osre": 6, "x!=y": 7}
 IN_SRC = {"pins": 0, "x": 1, "y": 2, "null": 3, "isr": 6, "osr": 7}
 OUT_DST = {"pins": 0, "x": 1, "y": 2, "null": 3, "pindirs": 4, "pc": 5}
@@ -146,12 +146,22 @@ def _encode(n, s, side_set, labels):
         return (df << 11) | (c << 8) | addr
     elif mnem == "wait":
         toks = rest.replace(",", " ").split()
-        if len(toks) != 3 or toks[1] != "pin":
-            raise AsmError(f"line {n}: wait 0|1 pin N")
+        if len(toks) != 3 or toks[1] not in ("pin", "irq"):
+            raise AsmError(f"line {n}: wait 0|1 pin|irq N")
         pol, idx = _num(toks[0], n), _num(toks[2], n)
         if pol not in (0, 1) or not 0 <= idx < 8:
             raise AsmError(f"line {n}: bad wait operands")
-        arg = (pol << 7) | idx
+        arg = (pol << 7) | ((toks[1] == "irq") << 5) | idx
+    elif mnem == "irq":
+        toks = rest.replace(",", " ").split()
+        if len(toks) == 1:
+            toks = ["set"] + toks
+        if len(toks) != 2 or toks[0] not in ("set", "clear"):
+            raise AsmError(f"line {n}: irq [set|clear] N")
+        idx = _num(toks[1], n)
+        if not 0 <= idx < 8:
+            raise AsmError(f"line {n}: irq flag must be 0..7")
+        arg = ((toks[0] == "clear") << 6) | idx
     elif mnem == "in":
         if len(ops) != 2:
             raise AsmError(f"line {n}: in src, bits")
@@ -189,7 +199,7 @@ def _encode(n, s, side_set, labels):
     else:
         if rest:
             raise AsmError(f"line {n}: nop takes no operands")
-        arg = 0
+        op, arg = 5, (2 << 5) | 2
     return (op << 13) | (df << 8) | arg
 
 
