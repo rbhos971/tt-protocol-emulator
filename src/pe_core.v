@@ -85,9 +85,8 @@ module pe_core (
   reg app_used;
   reg [5:0] app_rem;
   reg [31:0] app_sr;
-  reg [15:0] crc_pstream;
-  reg [4:0] crc_pn;
-  reg crc_plast;
+  reg [7:0] crc_pstream;
+  reg [3:0] crc_pn;
   reg tx_lvl;
   reg tx_last;
   reg [2:0] tx_run;
@@ -188,17 +187,14 @@ module pe_core (
   function [31:0] crc_step;
     input [31:0] c;
     input [31:0] poly;
-    input [15:0] stream;
-    input [4:0] n;
-    input last;
+    input [7:0] stream;
+    input [3:0] n;
     integer k;
     reg [31:0] t;
-    reg en;
     begin
       t = c;
-      for (k = 0; k < 16; k = k + 1) begin
-        en = last ? ({1'b0, k[4:0]} >= 6'd16 - {1'b0, n}) : (k[4:0] < n);
-        if (en) t = {t[30:0], 1'b0} ^ ((t[31] ^ stream[15 - k]) ? poly : 32'd0);
+      for (k = 0; k < 8; k = k + 1) begin
+        if (k[3:0] < n) t = {t[30:0], 1'b0} ^ ((t[31] ^ stream[7 - k]) ? poly : 32'd0);
       end
       crc_step = t;
     end
@@ -237,8 +233,9 @@ module pe_core (
   reg [4:0] osc_n;
   reg [31:0] crc_n;
   reg crc_pend_n;
-  reg [15:0] crc_pstream_n;
-  wire [31:0] crc_fwd = crc_pend ? crc_step(crc, crcpoly32, crc_pstream, crc_pn, crc_plast) : crc;
+  reg [7:0] crc_pstream_n;
+  reg [15:0] crc_s16;
+  wire [31:0] crc_fwd = crc_pend ? crc_step(crc, crcpoly32, crc_pstream, crc_pn) : crc;
   wire app_avail = app_en && (!app_used || app_rem != 6'd0);
   wire [31:0] app_cur = app_used ? app_sr : (out_right ? bitrev32(app_inv ? ~crc : crc) : (app_inv ? ~crc : crc));
   reg app_used_n;
@@ -290,7 +287,8 @@ module pe_core (
     app_clear = 1'b0;
     app_left = 6'd0;
     crc_pend_n = 1'b0;
-    crc_pstream_n = 16'd0;
+    crc_pstream_n = 8'd0;
+    crc_s16 = 16'd0;
     crc_plast_n = 1'b0;
     crc_src = 16'd0;
     crc_feed = 1'b0;
@@ -544,7 +542,8 @@ module pe_core (
         end else begin
           if (crc_feed) begin
             crc_pend_n = 1'b1;
-            crc_pstream_n = crc_right ? bitrev(crc_src) : crc_src;
+            crc_s16 = crc_right ? bitrev(crc_src) : crc_src;
+            crc_pstream_n = crc_plast_n ? (crc_s16[7:0] << ((nbits >= 5'd8) ? 4'd0 : (4'd8 - nbits[3:0]))) : crc_s16[15:8];
           end
           dly_n = delay;
         end
@@ -672,9 +671,8 @@ module pe_core (
       app_rem <= 6'd0;
       app_sr <= 32'd0;
       crc_pend <= 1'b0;
-      crc_pstream <= 16'd0;
-      crc_pn <= 5'd0;
-      crc_plast <= 1'b0;
+      crc_pstream <= 8'd0;
+      crc_pn <= 4'd0;
       tx_lvl <= 1'b1;
       tx_last <= 1'b0;
       tx_run <= 3'd0;
@@ -715,8 +713,7 @@ module pe_core (
       app_sr <= app_sr_n;
       crc_pend <= crc_pend_n;
       crc_pstream <= crc_pstream_n;
-      crc_pn <= nbits;
-      crc_plast <= crc_plast_n;
+      crc_pn <= (nbits >= 5'd8) ? 4'd8 : nbits[3:0];
       tx_lvl <= tx_lvl_n;
       tx_last <= tx_last_n;
       tx_run <= tx_run_n;

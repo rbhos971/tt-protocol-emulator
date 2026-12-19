@@ -744,6 +744,7 @@ async def test_crc16_usb_random(dut):
 
 @cocotb.test()
 async def test_crc_on_out_path_multibit(dut):
+    """Multi-bit shifts (up to 8 bits each, the CRC unit's limit per instruction) feed the CRC in wire order."""
     host = await reset(dut)
     prog = assemble("""
         pull block
@@ -751,7 +752,8 @@ async def test_crc_on_out_path_multibit(dut):
     .wrap_target
         pull block
         out null, 5
-        out null, 11
+        out null, 3
+        out null, 8
         mov isr, crc
         push block
     .wrap
@@ -2142,3 +2144,46 @@ async def test_ethernet_full_size_frame_rx_over_fast_port(dut):
     got, residue = await rx
     assert got == frame, f"{len(got)} bytes, first diff at {next((i for i in range(min(len(got), len(frame))) if got[i] != frame[i]), None)}"
     assert residue == 0xC704DD7B, f"residue {residue:#010x}"
+
+
+def crc_bits(bits, width, poly, init):
+    c = init
+    top = 1 << (width - 1)
+    for b in bits:
+        fb = bool(c & top) ^ b
+        c = ((c << 1) & ((1 << width) - 1)) ^ (poly if fb else 0)
+    return c
+
+
+@cocotb.test()
+async def test_crc_on_in_left_partial(dut):
+    """in with a left shift feeds the low n bits of the source, most significant first, for any n up to 8."""
+    host = await reset(dut)
+    prog = assemble("""
+        pull block
+        mov crc, osr
+    .wrap_target
+        pull block
+        mov x, osr
+        in x, 3
+        in x, 1
+        in x, 7
+        mov isr, crc
+        push block
+    .wrap
+    """)
+    await host.load(prog)
+    await host.cfg(CFG_SHIFTCTRL, shiftctrl(in_right=0))
+    await host.cfg(CFG_CRCPOLY, 0x1021)
+    await host.cfg(CFG_CRCSRC, CRCSRC_IN)
+    await host.cfg(CFG_EXECCTRL, prog.execctrl())
+    await host.restart()
+    await host.run()
+    await host.push(0xFFFF)
+    crc = 0xFFFF
+    for x in (0x0005, 0x00A3, 0x7F6B, 0x0040):
+        await host.push(x)
+        bits = [(x >> i) & 1 for i in (2, 1, 0)] + [x & 1] + [(x >> i) & 1 for i in range(6, -1, -1)]
+        crc = crc_bits(bits, 16, 0x1021, crc)
+        got = await host.pop()
+        assert got == crc, f"x={x:#06x}: crc {got:#06x}, want {crc:#06x}"
