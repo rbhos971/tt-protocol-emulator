@@ -21,7 +21,7 @@ module tt_um_rbhos971_protoemu (
   wire [7:0] start_pc;
   wire [1:0] hlane;
   wire cfg_we;
-  wire [2:0] cfg_addr;
+  wire [3:0] cfg_addr;
   wire [15:0] cfg_wdata;
   wire txf_push;
   wire [15:0] txf_wdata;

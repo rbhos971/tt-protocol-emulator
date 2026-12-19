@@ -15,9 +15,6 @@
   "//": "Users have reported that values up to 80 worked well for them.",
   "PL_TARGET_DENSITY_PCT": 60,
 
-  "//": "Never let synthesis use I/O pad cells: LibreLane hands it the pad library too, and on large designs ABC picks the 16 mA pad driver as a strong buffer, which cannot be placed in a core row.",
-  "EXTRA_EXCLUDED_CELLS": ["sg13cmos5l_IOPad*"],
-
   "//": "CLOCK_PERIOD - Increase this in case you are getting setup time violations.",
   "//": "The value is in nanoseconds, so 20ns == 50MHz.",
   "CLOCK_PERIOD": 16,
@@ -35,6 +32,8 @@
   "CLOCK_PORT": "clk",
   "PNR_SDC_FILE": "dir::pnr.sdc",
   "SIGNOFF_SDC_FILE": "dir::signoff.sdc",
+  "GRT_ANTENNA_ITERS": 10,
+  "RUN_HEURISTIC_DIODE_INSERTION": true,
 
   "//": "======== IHP SRAM macro (RM_IHPSG13_1P_256x16_c2_bm_bist) ========",
 

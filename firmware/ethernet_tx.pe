@@ -1,0 +1,31 @@
+; 10BASE-T frame transmitter: preamble and SFD made on chip, the Ethernet FCS (CRC-32)
+; generated and appended on chip.
+; Manchester line coding (LINECTRL = MAN | 3 << 5 [| DIFF]) at 60 MHz, clkdiv 1: 6 clocks per bit.
+; SHIFTCTRL: out right, autopull at 16 (or 8). CRCPOLY = 0x04C1, CRCPOLYLO = 0x1DB7,
+; CRCSRC = out | crc32 | append | invert | 32 << 5.
+; Per frame the host restarts the lane, pushes the first frame words (low byte first), runs it
+; and keeps pushing. When the FIFO runs dry the frame ends: autopull takes the FCS from the CRC
+; unit, so it follows the data with no gap, then the line is held high for 2.5 bits and released.
+    set pins, 0
+    set pindirs, 3
+    set coder, 0
+    set y, 30
+pre:
+    mov osr, ~null
+    out pins, 1 [4]
+    mov osr, null
+    out pins, 1 [3]
+    jmp y-- pre
+    mov osr, ~null
+    out pins, 1 [5]
+    out pins, 1 [2]
+    out null, 15
+    mov crc, ~null [1]
+data:
+    out pins, 1 [4]
+    jmp !osre data
+    set pins, 1 [14]
+    set pins, 0
+    set pindirs, 0
+park:
+    jmp park

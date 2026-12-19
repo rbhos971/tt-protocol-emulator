@@ -667,7 +667,7 @@ async def test_i2c_100khz_timing(dut):
         assert lo * 16.67 >= 4700, f"SCL low {lo} cycles is under the 4.7 us minimum"
 
 
-CFG_CRCPOLY, CFG_CRCSRC = 5, 6
+CFG_CRCPOLY, CFG_CRCSRC, CFG_CRCPOLYLO = 5, 6, 8
 
 
 def crc_reference(data, width, poly, init, refin, refout, xorout):
@@ -1695,3 +1695,216 @@ async def test_computed_jump_and_wrap(dut):
     await host.run()
     assert await host.pop(timeout=3000) == 0, "out pc skipped to target, x is still 0"
     assert await host.pop(timeout=3000) == 0x33, "mov pc went to t2 (x=3), then the wrap repeats in x, 4"
+
+
+# ---------------------------------------------------------------- CRC-32 and 10BASE-T frames with FCS
+
+import zlib  # noqa: E402
+
+ETH_POLY = 0x04C11DB7
+CRCSRC_OUT, CRCSRC_IN, CRC32, CRC_APPEND, CRC_APPEND_INV = 1, 2, 1 << 2, 1 << 3, 1 << 4
+
+
+def eth_fcs(data):
+    return zlib.crc32(bytes(data)).to_bytes(4, "little")
+
+
+def crc32_register(data):
+    """The hardware register after the given bytes, init all ones, LSB-first input, no output flip."""
+    return crc_reference(bytes(data), 32, ETH_POLY, 0xFFFFFFFF, True, False, 0)
+
+
+@cocotb.test()
+async def test_crc32_matches_zlib(dut):
+    """32-bit mode: the register halves give the Ethernet CRC of '123456789' and of random data."""
+    random.seed(32)
+    for data in (CHECK, bytes(random.randrange(256) for _ in range(23))):
+        host = await reset(dut)
+        prog = fw("crc_bytes.pe")
+        await host.load(prog)
+        await host.cfg(CFG_SHIFTCTRL, shiftctrl(out_right=1, in_right=1))
+        await host.cfg(CFG_CRCPOLY, ETH_POLY >> 16)
+        await host.cfg(CFG_CRCPOLYLO, ETH_POLY & 0xFFFF)
+        await host.cfg(CFG_CRCSRC, CRCSRC_IN | CRC32)
+        await host.cfg(CFG_EXECCTRL, prog.execctrl())
+        await host.restart()
+        await host.run()
+        await host.push(0xFFFF)
+        for b in data:
+            await host.push(b)
+        await host.push(0x100)
+        reg = (await host.pop()) << 16 | await host.pop()
+        assert reg == crc32_register(data), f"register {reg:#010x}"
+        assert reflect(reg, 32) ^ 0xFFFFFFFF == zlib.crc32(data), "reflected and inverted = zlib.crc32"
+
+
+async def eth_tx_setup(host, lane=0, diff=True):
+    prog = fw("ethernet_tx.pe")
+    await host.load(prog, lane=lane)
+    await host.cfg(CFG_CLKDIV, 1, lane=lane)
+    await host.cfg(CFG_PINCTRL, pinctrl(out_base=0, set_base=0), lane=lane)
+    n = 2 if diff else 1
+    await host.cfg(CFG_PINCTRL2, n | n << 4, lane=lane)
+    await host.cfg(CFG_SHIFTCTRL, shiftctrl(out_right=1, autopull=1, pull_th=16), lane=lane)
+    await host.cfg(CFG_CRCPOLY, ETH_POLY >> 16, lane=lane)
+    await host.cfg(CFG_CRCPOLYLO, ETH_POLY & 0xFFFF, lane=lane)
+    await host.cfg(CFG_CRCSRC, CRCSRC_OUT | CRC32 | CRC_APPEND | CRC_APPEND_INV | 32 << 5, lane=lane)
+    await host.cfg(CFG_LINECTRL, lc_manchester(half=3, diff=diff), lane=lane)
+    await host.cfg(CFG_EXECCTRL, prog.execctrl(), lane=lane)
+
+
+async def eth_tx_send(host, payload, lane=0):
+    assert len(payload) % 2 == 0
+    words = [payload[i] | payload[i + 1] << 8 for i in range(0, len(payload), 2)]
+    await host.halt(lane)
+    await host.restart(lane)
+    for w in words[:8]:
+        await host.push(w, lane=lane)
+    await host.run(lane)
+    for w in words[8:]:
+        await host.push(w, lane=lane)
+
+
+@cocotb.test()
+async def test_ethernet_tx_appends_fcs(dut):
+    """Preamble, SFD, data and the on-chip FCS go out as one unbroken Manchester stream, 6 clocks per bit."""
+    host = Host(dut, half=4)
+    await reset(dut)
+    await eth_tx_setup(host)
+    random.seed(46)
+    payload = [random.randrange(256) for _ in range(14)]
+    want = manchester_halves(ETH_PREAMBLE + payload + list(eth_fcs(payload)))
+
+    async def capture():
+        while not (int(dut.uio_oe.value) & 1):
+            await ClockCycles(dut.clk, 1)
+        while pin(dut, 0) == 0:
+            await ClockCycles(dut.clk, 1)
+        trace = []
+        for _ in range(len(want) * 3 + 24):
+            trace.append((pin(dut, 0), pin(dut, 1)))
+            await ClockCycles(dut.clk, 1)
+        return trace
+
+    cap = cocotb.start_soon(capture())
+    await eth_tx_send(host, payload)
+    trace = await cap
+    got = [0] + [trace[(k - 1) * 3 + 1][0] for k in range(1, len(want))]
+    diff = next((i for i in range(len(want)) if got[i] != want[i]), None)
+    assert diff is None, f"first wrong half-bit {diff} (byte {diff // 16 if diff else 0} of {len(want) // 16})"
+    for t in range(1, (len(want) - 1) * 3):
+        if trace[t][0] != trace[t - 1][0]:
+            assert t % 3 == 0, f"edge off the half-bit grid at clock {t}"
+    bad = [t for t, (p, n) in enumerate(trace[: (len(want) - 1) * 3]) if n != 1 - p]
+    assert not bad, f"TD- is not the complement at clock {bad[0]}"
+
+
+async def eth_rx_setup(host, lane=0):
+    prog = fw("ethernet_rx.pe")
+    await host.load(prog, lane=lane)
+    await host.cfg(CFG_CLKDIV, 1, lane=lane)
+    await host.cfg(CFG_PINCTRL, pinctrl(in_base=0), lane=lane)
+    await host.cfg(CFG_SHIFTCTRL, shiftctrl(in_right=1, autopush=1, push_th=8), lane=lane)
+    await host.cfg(CFG_CRCPOLY, ETH_POLY >> 16, lane=lane)
+    await host.cfg(CFG_CRCPOLYLO, ETH_POLY & 0xFFFF, lane=lane)
+    await host.cfg(CFG_CRCSRC, CRCSRC_IN | CRC32, lane=lane)
+    await host.cfg(CFG_LINECTRL, lc_manchester(hold=5), lane=lane)
+    await host.cfg(CFG_EXECCTRL, prog.execctrl(), lane=lane)
+    await host.restart(lane)
+    await host.run(lane)
+
+
+async def eth_receive(host, lane=0):
+    got = []
+    while True:
+        w = await host.pop(timeout=5000, lane=lane)
+        if w == 0xFFFF:
+            break
+        got.append(w >> 8)
+    residue = (await host.pop(timeout=5000, lane=lane)) << 16 | await host.pop(timeout=5000, lane=lane)
+    return got, residue
+
+
+@cocotb.test()
+async def test_ethernet_rx_checks_fcs(dut):
+    """The receiver finds the SFD, returns the frame and the CRC residue: 0xC704DD7B for a good FCS."""
+    good_residue = crc32_register(b"\x00" + eth_fcs(b"\x00"))
+    assert good_residue == 0xC704DD7B
+    host = Host(dut, half=4)
+    await reset(dut)
+    set_in(dut, 1, 0)
+    await eth_rx_setup(host)
+    random.seed(47)
+    for corrupt in (False, True):
+        payload = [random.randrange(256) for _ in range(6)]
+        fcs = list(eth_fcs(payload))
+        if corrupt:
+            fcs[1] ^= 0x10
+        rx = cocotb.start_soon(eth_receive(host))
+        await man_drive(dut, ETH_PREAMBLE + payload + fcs, 100.0)
+        got, residue = await rx
+        assert got == payload + fcs, f"frame bytes {[hex(b) for b in got]}"
+        if corrupt:
+            assert residue != good_residue, "a corrupted FCS must not give the good residue"
+        else:
+            assert residue == good_residue, f"residue {residue:#010x}"
+        await ClockCycles(dut.clk, 40)
+
+
+@cocotb.test()
+async def test_ethernet_loopback_with_fcs(dut):
+    """Lane 0 sends frames with the hardware FCS, lane 1 receives them and finds the FCS good."""
+    host = Host(dut, half=4)
+    await reset(dut)
+
+    async def wire():
+        while True:
+            await RisingEdge(dut.clk)
+            oe, out = int(dut.uio_oe.value), int(dut.uio_out.value)
+            set_in(dut, 1, (out & 1) if oe & 1 else 0)
+
+    cocotb.start_soon(wire())
+    await eth_tx_setup(host, lane=0, diff=False)
+    await eth_rx_setup(host, lane=1)
+    for payload in ([0x01, 0x02, 0x03, 0x04], [0xFF] * 4, [0x00] * 4):
+        rx = cocotb.start_soon(eth_receive(host, lane=1))
+        await eth_tx_send(host, payload, lane=0)
+        got, residue = await rx
+        assert got == payload + list(eth_fcs(payload)), f"got {[hex(b) for b in got]}"
+        assert residue == 0xC704DD7B, f"residue {residue:#010x}"
+
+
+@cocotb.test()
+async def test_append_rearms_and_ends_loop(dut):
+    """Append on autopull: a jmp !osre right after the last chunk ends the loop, and mov crc re-arms it."""
+    src = """
+        mov y, ~null
+    l1:
+        jmp y-- b1
+    b1:
+        out null, 8
+        jmp !osre l1
+        mov isr, ~y
+        push block
+        mov crc, null
+        mov y, ~null
+    l2:
+        jmp y-- b2
+    b2:
+        out null, 8
+        jmp !osre l2
+        mov isr, ~y
+        push block
+    park:
+        jmp park
+    """
+    host = await reset(dut)
+    prog = assemble(src)
+    await host.load(prog)
+    await host.cfg(CFG_SHIFTCTRL, shiftctrl(autopull=1, pull_th=8))
+    await host.cfg(CFG_CRCSRC, CRC_APPEND | 16 << 5)
+    await host.cfg(CFG_EXECCTRL, prog.execctrl())
+    await host.restart()
+    await host.run()
+    assert await host.pop(timeout=3000) == 2, "first append: two 8-bit chunks"
+    assert await host.pop(timeout=3000) == 2, "after mov crc the append runs again"

@@ -20,6 +20,7 @@ CFG_PINCTRL2 = 4
 CFG_CRCPOLY = 5
 CFG_CRCSRC = 6
 CFG_LINECTRL = 7
+CFG_CRCPOLYLO = 8
 
 ST_TX_EMPTY = 1 << 0
 ST_TX_FULL = 1 << 1
@@ -98,7 +99,7 @@ class ProtoEmu:
 
     # configuration and program memory
     def cfg(self, reg, value, lane=0):
-        self.xfer([self._cmd(0x20, lane), reg & 7, (value >> 8) & 0xFF, value & 0xFF])
+        self.xfer([self._cmd(0x20, lane), reg & 15, (value >> 8) & 0xFF, value & 0xFF])
 
     def sram_write(self, addr, value, lane=0):
         self.xfer([self._cmd(0x70, lane), addr & 0xFF, (value >> 8) & 0xFF, value & 0xFF])

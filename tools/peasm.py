@@ -174,6 +174,10 @@ def _encode(n, s, side_set, labels):
             mop, src = 1, src[1:].strip()
         elif src.startswith("::"):
             mop, src = 2, src[2:].strip()
+        if src == "crclo":
+            if mop:
+                raise AsmError(f"line {n}: crclo takes no ! or ::")
+            mop, src = 3, "crc"
         arg = (lookup(MOV_DST, ops[0], "mov destination") << 5) | (mop << 3) | lookup(MOV_SRC, src, "mov source")
     elif mnem == "set":
         if len(ops) != 2:
