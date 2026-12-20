@@ -3219,3 +3219,706 @@ async def test_usb_fs_rx(dut):
             await ClockCycles(dut.clk, 40)
     assert not (await host.status()) & ST_STUFF_ERR
 
+
+
+class SwdTarget:
+    """ARM SWD target (ADIv5 DP) on SWDIO = GPIO0 (pulled up), SWCLK = GPIO1. It samples on SWCLK rising
+    edges and changes SWDIO right after them. Line reset = 50+ ones; packets need start/stop/park and
+    parity right, else it locks out until the next line reset. DP: IDCODE, CTRL/STAT, SELECT, RDBUFF.
+    AP reads answer WAIT once, then OK."""
+
+    IDCODE = 0x0BC11477
+
+    def __init__(self, dut):
+        self.dut = dut
+        self.drive = None          # None = released, else the bit it drives
+        self.ones = 0
+        self.state = "lockout"
+        self.bits = []
+        self.queue = []
+        self.after = None
+        self.ctrl = 0
+        self.select = 0
+        self.ap = {(0xF, 0xC): 0x04770031, (0x0, 0x4): 0x20000000}
+        self.ap_waits = 1
+        self.log = []
+        self.errors = []
+        self.last_clk = 0
+        cocotb.start_soon(self._run())
+
+    def bus(self):
+        oe, out = int(self.dut.uio_oe.value), int(self.dut.uio_out.value)
+        if oe & 1:
+            if self.drive is not None:
+                self.errors.append("contention")
+            return out & 1
+        return 1 if self.drive is None else self.drive
+
+    async def _run(self):
+        while True:
+            await RisingEdge(self.dut.clk)
+            set_in(self.dut, 1, self.bus())
+            clk = (int(self.dut.uio_out.value) >> 1) & (int(self.dut.uio_oe.value) >> 1) & 1
+            if clk and not self.last_clk:
+                self.edge(self.bus(), int(self.dut.uio_oe.value) & 1)
+            self.last_clk = clk
+
+    def respond(self, ack, data=None):
+        bits = [ack & 1, ack >> 1 & 1, ack >> 2 & 1]
+        if data is not None:
+            bits += [(data >> i) & 1 for i in range(32)] + [bin(data).count("1") & 1]
+        self.queue = bits + [None]
+
+    def edge(self, b, host_drives):
+        if self.queue:
+            self.drive = self.queue.pop(0)
+            if not self.queue and self.after:
+                self.state, self.after, self.bits = self.after, None, []
+            return
+        if not host_drives:
+            return
+        self.ones = self.ones + 1 if b else 0
+        if self.ones >= 50:
+            self.state, self.bits = "reset", []
+            return
+        if self.state == "reset" and b == 0:
+            self.state = "idle"
+        elif self.state == "idle" and b == 1:
+            self.state, self.bits = "req", [1]
+        elif self.state == "req":
+            self.bits.append(b)
+            if len(self.bits) == 8:
+                self.request(self.bits)
+        elif self.state == "wdata":
+            self.bits.append(b)
+            if len(self.bits) == 33:
+                v = sum(x << i for i, x in enumerate(self.bits[:32]))
+                if (bin(v).count("1") & 1) != self.bits[32]:
+                    self.errors.append("write parity")
+                self.write(self.pending, v)
+                self.state = "idle"
+
+    def request(self, r):
+        start, apndp, rnw, a2, a3, par, stop, park = r
+        if stop != 0 or park != 1 or par != (apndp ^ rnw ^ a2 ^ a3):
+            self.errors.append(f"bad request {r}")
+            self.state = "lockout"
+            return
+        addr = a2 << 2 | a3 << 3
+        self.log.append(("AP" if apndp else "DP", "R" if rnw else "W", addr))
+        self.state = "busy"
+        if apndp and self.ap_waits:
+            self.ap_waits -= 1
+            self.respond(2)
+            self.after = "idle"
+        elif rnw:
+            self.respond(1, self.read(apndp, addr))
+            self.after = "idle"
+        else:
+            self.pending = (apndp, addr)
+            self.respond(1)
+            self.after = "wdata"
+
+    def read(self, ap, addr):
+        if ap:
+            return self.ap.get((self.select >> 4 & 0xF, addr), 0)
+        if addr == 0:
+            return self.IDCODE
+        if addr == 4:
+            acks = (self.ctrl << 1) & 0xA0000000          # CxxxPWRUPREQ (30, 28) -> CxxxPWRUPACK (31, 29)
+            return self.ctrl | acks
+        return 0
+
+    def write(self, dst, v):
+        ap, addr = dst
+        self.log.append(("AP" if ap else "DP", "W", addr, v))
+        if not ap and addr == 4:
+            self.ctrl = v
+        elif not ap and addr == 8:
+            self.select = v
+
+
+def swd_request(ap, rnw, addr):
+    a2, a3 = addr >> 2 & 1, addr >> 3 & 1
+    bits = [1, ap, rnw, a2, a3, ap ^ rnw ^ a2 ^ a3, 0, 1]
+    return sum(b << i for i, b in enumerate(bits))
+
+
+class SwdHost:
+    def __init__(self, host, lab):
+        self.host, self.lab = host, lab
+
+    async def raw(self, bits):
+        await self.host.push(self.lab["raw"] | (len(bits) - 1) << 8)
+        for i in range(0, len(bits), 16):
+            await self.host.push(sum(b << j for j, b in enumerate(bits[i:i + 16])))
+
+    async def transfer(self, ap, rnw, addr, data=None, retries=4):
+        for _ in range(retries):
+            await self.host.push(self.lab["req"] | swd_request(ap, rnw, addr) << 8)
+            ack = (await self.host.pop(timeout=4000)) >> 13
+            if ack == 1:
+                break
+            await self.host.push(self.lab["own"])
+            await self.raw([0] * 8)
+        else:
+            raise AssertionError(f"no OK ack (last {ack})")
+        if rnw:
+            await self.host.push(self.lab["rdata"])
+            lo = await self.host.pop(timeout=4000)
+            hi = await self.host.pop(timeout=4000)
+            par = (await self.host.pop(timeout=4000)) >> 15
+            v = lo | hi << 16
+            assert par == bin(v).count("1") & 1, "read parity"
+        else:
+            await self.host.push(self.lab["wdata"])
+            for w in (data & 0xFFFF, data >> 16, bin(data).count("1") & 1):
+                await self.host.push(w)
+            v = None
+        await self.raw([0] * 8)
+        return v
+
+
+@cocotb.test()
+async def test_swd_debug_port(dut):
+    """SWD host firmware against an ADIv5 target model: line reset, IDCODE, power-up via CTRL/STAT,
+    SELECT, and an AP read that answers WAIT once before OK."""
+    host = await reset(dut)
+    t = SwdTarget(dut)
+    prog = fw("swd.pe")
+    await host.load(prog)
+    await host.cfg(CFG_CLKDIV, 8)
+    await host.cfg(CFG_PINCTRL, pinctrl(out_base=0, set_base=0, in_base=0, side_base=1, side_n=1))
+    await host.cfg(CFG_PINCTRL2, 1 | 2 << 4)
+    await host.cfg(CFG_SHIFTCTRL, shiftctrl(out_right=1, in_right=1, autopull=1, pull_th=16))
+    await host.cfg(CFG_EXECCTRL, prog.execctrl())
+    await host.run()
+    swd = SwdHost(host, prog.labels)
+    await swd.raw([1] * 56 + [0] * 8)
+    await ClockCycles(dut.clk, 64 * 16 + 100)
+    assert t.state == "idle", f"line reset seen ({t.state})"
+    assert await swd.transfer(0, 1, 0x0) == SwdTarget.IDCODE
+    await swd.transfer(0, 0, 0x4, 0x50000000)
+    assert await swd.transfer(0, 1, 0x4) == 0xF0000000, "power-up acks"
+    await swd.transfer(0, 0, 0x8, 0x000000F0)
+    assert await swd.transfer(1, 1, 0xC) == 0x04770031, "AP IDR after one WAIT"
+    assert t.ap_waits == 0
+    assert not t.errors, t.errors
+    assert ("DP", "W", 4, 0x50000000) in t.log and ("DP", "W", 8, 0xF0) in t.log
+
+
+class JtagTap:
+    """IEEE 1149.1 TAP on TCK = GPIO2, TMS = GPIO1, TDI = GPIO0, TDO = GPIO3 (driven only in Shift states,
+    else pulled up). 4-bit IR: IDCODE (1, selected by reset), USER (8, a 32-bit read/write register), BYPASS (F)."""
+
+    IDCODE = 0x4BA00477
+    NEXT = {"TLR": ("RTI", "TLR"), "RTI": ("RTI", "SDS"), "SDS": ("CDR", "SIS"), "CDR": ("SDR", "E1D"),
+            "SDR": ("SDR", "E1D"), "E1D": ("PDR", "UDR"), "PDR": ("PDR", "E2D"), "E2D": ("SDR", "UDR"),
+            "UDR": ("RTI", "SDS"), "SIS": ("CIR", "TLR"), "CIR": ("SIR", "E1I"), "SIR": ("SIR", "E1I"),
+            "E1I": ("PIR", "UIR"), "PIR": ("PIR", "E2I"), "E2I": ("SIR", "UIR"), "UIR": ("RTI", "SDS")}
+
+    def __init__(self, dut):
+        self.dut = dut
+        self.state = "TLR"
+        self.ir, self.user = 1, 0
+        self.sr, self.n = 0, 0
+        self.tdo = 1
+        self.last_tck = 0
+        self.history = []
+        cocotb.start_soon(self._run())
+
+    async def _run(self):
+        while True:
+            await RisingEdge(self.dut.clk)
+            out, oe = int(self.dut.uio_out.value), int(self.dut.uio_oe.value)
+            tck = (out >> 2) & (oe >> 2) & 1
+            if tck and not self.last_tck:
+                self.rise(out & 1, (out >> 1) & 1)
+            elif self.last_tck and not tck:
+                self.tdo = self.sr & 1 if self.state in ("SDR", "SIR") else 1
+            self.last_tck = tck
+            set_in(self.dut, 8, self.tdo << 3)
+
+    def dr_len(self):
+        return {1: 32, 8: 32}.get(self.ir, 1)
+
+    def rise(self, tdi, tms):
+        st = self.state
+        if st in ("SDR", "SIR"):
+            self.sr = (self.sr >> 1) | (tdi << (self.n - 1))
+        nxt = self.NEXT[st][tms]
+        if nxt == "CDR":
+            self.n = self.dr_len()
+            self.sr = {1: self.IDCODE, 8: self.user}.get(self.ir, 0)
+        elif nxt == "CIR":
+            self.n, self.sr = 4, 0b0001
+        elif nxt == "UDR" and self.ir == 8:
+            self.user = self.sr
+        elif nxt == "UIR":
+            self.ir = self.sr & 0xF
+        elif nxt == "TLR":
+            self.ir = 1
+        if nxt != st:
+            self.history.append(nxt)
+        self.state = nxt
+
+
+class JtagHost:
+    def __init__(self, host, lab):
+        self.host, self.lab = host, lab
+
+    async def clocks(self, pairs):
+        """pairs = [(tdi, tms), ...]; returns the TDO bit sampled in each clock."""
+        tdo = []
+        for i in range(0, len(pairs), 256):
+            chunk = pairs[i:i + 256]
+            await self.host.push(self.lab["shift"] | (len(chunk) - 1) << 8)
+            bits = [b for tdi, tms in chunk for b in (tdi, tms)]
+            for j in range(0, len(bits), 16):
+                await self.host.push(sum(b << k for k, b in enumerate(bits[j:j + 16])))
+            words = [await self.host.pop(timeout=20000) for _ in range(len(chunk) // 16 + 1)]
+            for w in words[:-1]:
+                tdo += [(w >> k) & 1 for k in range(16)]
+            rest = len(chunk) % 16
+            tdo += [(words[-1] >> (16 - rest + k)) & 1 for k in range(rest)]
+        return tdo
+
+    async def scan(self, ir, bits_in, n):
+        """From Run-Test/Idle: Shift-IR or Shift-DR with n bits (LSB first), back to Run-Test/Idle."""
+        head = [(0, 1), (0, 1), (0, 0), (0, 0)] if ir else [(0, 1), (0, 0), (0, 0)]
+        body = [((bits_in >> k) & 1, 1 if k == n - 1 else 0) for k in range(n)]
+        tdo = await self.clocks(head + body + [(0, 1), (0, 0)])
+        out = tdo[len(head):len(head) + n]
+        return sum(b << k for k, b in enumerate(out))
+
+
+@cocotb.test()
+async def test_jtag_tap(dut):
+    """JTAG host firmware against a 1149.1 TAP model: reset, IDCODE, IR scan to USER, DR write/read back,
+    BYPASS (1-bit delay), and the TAP walked through the expected states."""
+    host = await reset(dut)
+    tap = JtagTap(dut)
+    prog = fw("jtag.pe")
+    await host.load(prog)
+    await host.cfg(CFG_CLKDIV, 8)
+    await host.cfg(CFG_PINCTRL, pinctrl(out_base=0, set_base=0, in_base=3, side_base=2, side_n=1))
+    await host.cfg(CFG_PINCTRL2, 2 | 3 << 4)
+    await host.cfg(CFG_SHIFTCTRL, shiftctrl(out_right=1, in_right=1, autopull=1, autopush=1, pull_th=16, push_th=16))
+    await host.cfg(CFG_EXECCTRL, prog.execctrl())
+    await host.run()
+    j = JtagHost(host, prog.labels)
+    await host.push(prog.labels["init"])
+    await j.clocks([(0, 1)] * 5 + [(0, 0)])
+    assert tap.state == "RTI", tap.state
+    assert await j.scan(False, 0, 32) == JtagTap.IDCODE
+    assert await j.scan(True, 0x8, 4) & 0b11 == 0b01, "IR capture pattern"
+    assert tap.ir == 8
+    await j.scan(False, 0xCAFEF00D, 32)
+    assert tap.user == 0xCAFEF00D
+    assert await j.scan(False, 0x12345678, 32) == 0xCAFEF00D, "read back"
+    await j.scan(True, 0xF, 4)
+    got = await j.scan(False, 0b1011001110, 10)
+    assert got == (0b1011001110 << 1) & 0x3FF, f"bypass delays by one bit: {got:#x}"
+    assert tap.history[:4] == ["RTI", "SDS", "CDR", "SDR"]
+
+
+class Ps2Keyboard:
+    """PS/2 keyboard on CLK = GPIO0, DATA = GPIO1 (open drain, pulled up). It clocks every bit at 16.7 kHz.
+    Device to host: data changes while CLK is high, the host reads it while CLK is low. Host to device:
+    after the host holds CLK low (>= 100 us), pulls DATA low and releases CLK, the keyboard clocks in 8 data
+    bits, parity and stop (sampling with CLK high), then acknowledges by pulling DATA low for one clock.
+    It answers 0xFF (reset) with FA AA and 0xED (LEDs) with FA, then the LED byte with FA."""
+
+    HALF = int(30 * 62.5)           # 30 us half period: 16.7 kHz
+
+    def __init__(self, dut):
+        self.dut = dut
+        self.clk_low = self.data_low = False
+        self.received, self.errors = [], []
+        self.leds = None
+        self.expect_leds = False
+        self.outq = []
+        cocotb.start_soon(self._wire())
+        cocotb.start_soon(self._run())
+
+    def chip(self):
+        return int(self.dut.uio_oe.value)
+
+    def clk(self):
+        return 0 if (self.chip() & 1 or self.clk_low) else 1
+
+    def data(self):
+        return 0 if (self.chip() & 2 or self.data_low) else 1
+
+    async def _wire(self):
+        while True:
+            await RisingEdge(self.dut.clk)
+            set_in(self.dut, 3, self.clk() | self.data() << 1)
+
+    async def wait_us(self, us):
+        """Idle gap between frames; ends early if the host starts pulling CLK low."""
+        for _ in range(int(us * 62.5)):
+            if self.chip() & 1:
+                return
+            await RisingEdge(self.dut.clk)
+
+    async def _run(self):
+        while True:
+            # host request to send: CLK held low by the host for >= 100 us
+            low = 0
+            while self.chip() & 1:
+                await RisingEdge(self.dut.clk)
+                low += 1
+            if low:
+                if low < 100 * 62:
+                    self.errors.append(f"inhibit too short: {low / 62.5:.0f} us")
+                if self.data() == 0:
+                    await self.receive()
+                continue
+            if self.outq:
+                await self.send(self.outq.pop(0))
+                await self.wait_us(200)
+            else:
+                await RisingEdge(self.dut.clk)
+
+    async def send(self, byte):
+        bits = [0] + [(byte >> i) & 1 for i in range(8)] + [1 ^ (bin(byte).count("1") & 1), 1]
+        for b in bits:
+            self.data_low = (b == 0)
+            await ClockCycles(self.dut.clk, self.HALF // 2)
+            self.clk_low = True
+            await ClockCycles(self.dut.clk, self.HALF)
+            self.clk_low = False
+            await ClockCycles(self.dut.clk, self.HALF // 2)
+        self.data_low = False
+
+    async def receive(self):
+        bits = []
+        for _ in range(10):
+            self.clk_low = True
+            await ClockCycles(self.dut.clk, self.HALF)
+            self.clk_low = False
+            await ClockCycles(self.dut.clk, self.HALF // 2)
+            bits.append(self.data())
+            await ClockCycles(self.dut.clk, self.HALF // 2)
+        data = sum(b << i for i, b in enumerate(bits[:8]))
+        if (bin(data).count("1") + bits[8]) & 1 != 1:
+            self.errors.append("parity")
+        if bits[9] != 1:
+            self.errors.append("stop")
+        self.data_low = True                       # ack
+        self.clk_low = True
+        await ClockCycles(self.dut.clk, self.HALF)
+        self.clk_low = False
+        await ClockCycles(self.dut.clk, self.HALF // 2)
+        self.data_low = False
+        self.received.append(data)
+        if self.expect_leds:
+            self.leds, self.expect_leds = data, False
+            self.outq.append(0xFA)
+        elif data == 0xFF:
+            self.outq += [0xFA, 0xAA]
+        elif data == 0xED:
+            self.expect_leds = True
+            self.outq.append(0xFA)
+        await self.wait_us(100)
+
+
+def ps2_send_word(byte):
+    bits = [(byte >> i) & 1 for i in range(8)] + [1 ^ (bin(byte).count("1") & 1)]
+    return sum((b ^ 1) << i for i, b in enumerate(bits))
+
+
+async def ps2_frame(host):
+    w = await host.pop(timeout=2000)
+    assert w & 0x1F == 0, f"expected a frame, got {w:#06x}"
+    f = w >> 5
+    assert f & 1 == 0 and f >> 10 == 1, f"start/stop {f:#x}"
+    data = (f >> 1) & 0xFF
+    assert (bin(data).count("1") + (f >> 9 & 1)) & 1 == 1, "odd parity"
+    return data
+
+
+@cocotb.test()
+async def test_ps2_keyboard(dut):
+    """PS/2 host firmware with a keyboard model: device-clocked receive of make/break codes, host-to-device
+    commands (reset, set LEDs) with the inhibit/request-to-send sequence and the device's ack."""
+    host = await reset(dut)
+    kb = Ps2Keyboard(dut)
+    prog = fw("ps2.pe")
+    await host.load(prog)
+    await host.cfg(CFG_CLKDIV, 62)
+    await host.cfg(CFG_PINCTRL, pinctrl(out_base=1, set_base=0, in_base=1))
+    await host.cfg(CFG_PINCTRL2, 1 | 2 << 4 | 0 << 8)
+    await host.cfg(CFG_SHIFTCTRL, shiftctrl(out_right=1, in_right=1, autopull=1, pull_th=16))
+    await host.cfg(CFG_EXECCTRL, prog.execctrl())
+    await host.run()
+    await ClockCycles(dut.clk, 2000)
+    kb.outq.append(0x1C)
+    assert await ps2_frame(host) == 0x1C, "make code for A"
+    for cmd, replies in ((0xFF, [0xFA, 0xAA]), (0xED, [0xFA]), (0x05, [0xFA])):
+        await host.push(ps2_send_word(cmd))
+        assert await host.pop(timeout=2000) == 0x7FFF, f"keyboard acked {cmd:#x}"
+        for r in replies:
+            assert await ps2_frame(host) == r
+    assert kb.leds == 0x05, "scroll + caps lock LEDs"
+    kb.outq += [0xF0, 0x1C]
+    assert [await ps2_frame(host), await ps2_frame(host)] == [0xF0, 0x1C], "break code"
+    assert kb.received == [0xFF, 0xED, 0x05]
+    assert not kb.errors, kb.errors
+
+
+def lin_pid(ident):
+    b = [(ident >> i) & 1 for i in range(6)]
+    p0 = b[0] ^ b[1] ^ b[2] ^ b[4]
+    p1 = 1 ^ (b[1] ^ b[3] ^ b[4] ^ b[5])
+    return ident | p0 << 6 | p1 << 7
+
+
+def lin_checksum(data, pid=None):
+    """Enhanced checksum (LIN 2.x) over PID + data; classic (pid=None) over data only."""
+    s = 0
+    for v in ([pid] if pid is not None else []) + list(data):
+        s += v
+        if s > 0xFF:
+            s -= 0xFF
+    return ~s & 0xFF
+
+
+class LinResponder:
+    """LIN responder on the bus (wired AND of the chip's TX = GPIO0 and its own TX); the chip's RX = GPIO1
+    sees the bus. Publishes a response for some IDs, subscribes to others; checks break, sync, PID parity
+    and checksums (classic for diagnostic IDs 0x3C/0x3D)."""
+
+    def __init__(self, dut, bit_clocks, publish, subscribe):
+        self.dut, self.bit = dut, bit_clocks
+        self.publish, self.subscribe = publish, subscribe
+        self.tx = 1
+        self.got, self.errors, self.headers = {}, [], []
+        cocotb.start_soon(self._wire())
+        cocotb.start_soon(self._run())
+
+    def chip_tx(self):
+        oe, out = int(self.dut.uio_oe.value), int(self.dut.uio_out.value)
+        return out & 1 if oe & 1 else 1
+
+    def bus(self):
+        return self.chip_tx() & self.tx
+
+    async def _wire(self):
+        while True:
+            await RisingEdge(self.dut.clk)
+            set_in(self.dut, 2, self.bus() << 1)
+
+    async def read_byte(self, timeout=None):
+        n = 0
+        while self.bus() == 1:
+            await RisingEdge(self.dut.clk)
+            n += 1
+            if timeout and n > timeout:
+                return None
+        await ClockCycles(self.dut.clk, self.bit * 3 // 2)
+        v = 0
+        for i in range(8):
+            v |= self.bus() << i
+            await ClockCycles(self.dut.clk, self.bit)
+        if self.bus() != 1:
+            self.errors.append("framing")
+        await ClockCycles(self.dut.clk, self.bit // 2)
+        return v
+
+    async def send_byte(self, v):
+        for b in [0] + [(v >> i) & 1 for i in range(8)] + [1]:
+            self.tx = b
+            await ClockCycles(self.dut.clk, self.bit)
+        self.tx = 1
+
+    async def _run(self):
+        while True:
+            while self.bus() == 1:
+                await RisingEdge(self.dut.clk)
+            low = 0
+            while self.bus() == 0:
+                await RisingEdge(self.dut.clk)
+                low += 1
+            if low < 11 * self.bit:
+                continue                                  # not a break
+            if await self.read_byte() != 0x55:
+                self.errors.append("sync")
+                continue
+            pid = await self.read_byte()
+            ident = pid & 0x3F
+            if lin_pid(ident) != pid:
+                self.errors.append(f"PID parity {pid:#x}")
+                continue
+            self.headers.append(ident)
+            enh = pid if ident < 0x3C else None
+            if ident in self.publish:
+                await ClockCycles(self.dut.clk, self.bit * 2)  # response space
+                data = self.publish[ident]
+                for v in data + [lin_checksum(data, enh)]:
+                    await self.send_byte(v)
+                    await ClockCycles(self.dut.clk, self.bit)  # inter-byte space
+            elif ident in self.subscribe:
+                n = self.subscribe[ident]
+                vals = [await self.read_byte(timeout=self.bit * 40) for _ in range(n + 1)]
+                if None in vals:
+                    self.errors.append(f"response for {ident:#x} timed out")
+                    continue
+                if lin_checksum(vals[:n], enh) != vals[n]:
+                    self.errors.append(f"checksum for {ident:#x}")
+                self.got[ident] = vals[:n]
+
+
+@cocotb.test()
+async def test_lin_commander(dut):
+    """LIN commander firmware with a responder: a header it answers (enhanced checksum), a frame the
+    commander publishes, and a diagnostic frame with the classic checksum."""
+    host = await reset(dut)
+    bit = 3255                                            # 19200 baud at 62.5 MHz
+    node = LinResponder(dut, bit, publish={0x10: [0x11, 0x22, 0x33, 0x44]}, subscribe={0x20: 2, 0x3C: 8})
+    prog = fw("lin.pe")
+    await host.load(prog)
+    await host.cfg(CFG_CLKDIV, bit // 5)
+    await host.cfg(CFG_PINCTRL, pinctrl(out_base=0, set_base=0, in_base=1))
+    await host.cfg(CFG_PINCTRL2, 1 | 1 << 4)
+    await host.cfg(CFG_SHIFTCTRL, shiftctrl(out_right=1, in_right=1))
+    await host.cfg(CFG_EXECCTRL, prog.execctrl())
+    await host.run()
+    lab = prog.labels
+
+    async def header(ident, extra):
+        for w in [lab["brk"], lab["tx"] | 0x55 << 8, lab["tx"] | lin_pid(ident) << 8] + extra:
+            await host.push(w)
+
+    await header(0x10, [lab["rx"] | 4 << 8])
+    resp = [(await host.pop(timeout=4000)) >> 8 for _ in range(5)]
+    assert resp[:4] == [0x11, 0x22, 0x33, 0x44]
+    assert resp[4] == lin_checksum(resp[:4], lin_pid(0x10)), "enhanced checksum"
+    data = [0xAB, 0xCD]
+    await header(0x20, [lab["tx"] | v << 8 for v in data + [lin_checksum(data, lin_pid(0x20))]])
+    diag = [0x7F, 0x06, 0xB2, 0x00, 0xFF, 0x7F, 0xFF, 0xFF]
+    await header(0x3C, [])
+    for v in diag + [lin_checksum(diag)]:
+        await host.push(lab["tx"] | v << 8)
+    await ClockCycles(dut.clk, bit * 120)
+    assert node.got == {0x20: data, 0x3C: diag}, node.got
+    assert node.headers == [0x10, 0x20, 0x3C]
+    assert not node.errors, node.errors
+
+
+class DaliGear:
+    """DALI control gear on the bus (wired AND of the chip's TX = GPIO0 and its own pull-down); the chip's
+    RX = GPIO1 sees the bus. Decodes forward frames (start, 16 bits MSB first, Manchester 1 = low-high,
+    stop >= 2 bits), and answers queries with a backward frame (start, 8 bits, stop) 9 Te later, on a
+    clock `skew` times slower than nominal to exercise the controller's resync. Handles broadcast direct
+    arc power (0xFE, level), RECALL MAX (0xFF 0x05, no reply), QUERY STATUS (0x90) and QUERY ACTUAL LEVEL (0xA0)."""
+
+    def __init__(self, dut, bit, skew=1.06):
+        self.dut, self.bit, self.skew = dut, bit, skew
+        self.low = False
+        self.level, self.frames, self.errors = 0, [], []
+        cocotb.start_soon(self._wire())
+        cocotb.start_soon(self._run())
+
+    def chip_tx(self):
+        oe, out = int(self.dut.uio_oe.value), int(self.dut.uio_out.value)
+        return out & 1 if oe & 1 else 1
+
+    def bus(self):
+        return 0 if (self.low or not self.chip_tx()) else 1
+
+    async def _wire(self):
+        while True:
+            await RisingEdge(self.dut.clk)
+            set_in(self.dut, 2, self.bus() << 1)
+
+    async def _run(self):
+        b = self.bit
+        while True:
+            while self.bus() == 1:
+                await RisingEdge(self.dut.clk)
+            halves = []
+            await ClockCycles(self.dut.clk, b // 4)
+            for _ in range(17):
+                halves.append(self.bus())
+                await ClockCycles(self.dut.clk, b // 2)
+                halves.append(self.bus())
+                await ClockCycles(self.dut.clk, b // 2)
+            bits = []
+            for i in range(17):
+                h1, h2 = halves[2 * i], halves[2 * i + 1]
+                if h1 == h2:
+                    self.errors.append(f"bit {i} not Manchester")
+                bits.append(h2)
+            for _ in range(2 * b // 4):
+                if self.bus() == 0:
+                    self.errors.append("stop bits")
+                    break
+                await RisingEdge(self.dut.clk)
+            if bits[0] != 1:
+                self.errors.append("start bit")
+            frame = sum(v << (15 - i) for i, v in enumerate(bits[1:]))
+            self.frames.append(frame)
+            reply = self.handle(frame >> 8, frame & 0xFF)
+            if reply is not None:
+                await ClockCycles(self.dut.clk, 9 * b // 2)
+                await self.send(reply)
+
+    def handle(self, addr, data):
+        if addr == 0xFE:
+            self.level = data
+        elif addr == 0xFF and data == 0x05:
+            self.level = 0xFE
+        elif addr == 0xFF and data == 0x90:
+            return 0x04 if self.level else 0x00
+        elif addr == 0xFF and data == 0xA0:
+            return self.level
+        return None
+
+    async def send(self, v):
+        half = int(self.bit * self.skew) // 2
+        for bit in [1] + [(v >> (7 - i)) & 1 for i in range(8)]:
+            self.low = bit == 1
+            await ClockCycles(self.dut.clk, half)
+            self.low = bit == 0
+            await ClockCycles(self.dut.clk, half)
+        self.low = False
+
+
+@cocotb.test()
+async def test_dali_controller(dut):
+    """DALI controller firmware (run 10x faster than 1200 baud to keep the simulation short) with a control
+    gear model: arc power, queries answered by backward frames on a 6% slow clock, and a command with no reply
+    (the receive times out)."""
+    host = await reset(dut)
+    bit = 5208                                          # 1200 baud x 10 at 62.5 MHz
+    gear = DaliGear(dut, bit)
+    prog = fw("dali.pe")
+    await host.load(prog)
+    await host.cfg(CFG_CLKDIV, bit // 16)
+    await host.cfg(CFG_PINCTRL, pinctrl(set_base=0, in_base=1))
+    await host.cfg(CFG_PINCTRL2, 1 << 4 | 1 << 8)
+    await host.cfg(CFG_SHIFTCTRL, shiftctrl(out_right=0, in_right=0))
+    await host.cfg(CFG_EXECCTRL, prog.execctrl())
+    await host.run()
+    lab = prog.labels
+
+    async def fwd(frame, answer=False):
+        await host.push(lab["fwd"] << 8)
+        await host.push(frame)
+        if answer:
+            await host.push(lab["rx"] << 8 | 120)
+            return await host.pop(timeout=4000)
+        await ClockCycles(dut.clk, 22 * bit)
+        return None
+
+    await fwd(0xFE80)
+    assert gear.level == 0x80
+    assert await fwd(0xFFA0, True) == 0x80, "QUERY ACTUAL LEVEL"
+    assert await fwd(0xFF90, True) == 0x04, "QUERY STATUS: lamp on"
+    assert await fwd(0xFF05, True) == 0xFFFF, "RECALL MAX has no backward frame"
+    assert gear.level == 0xFE
+    assert await fwd(0xFFA0, True) == 0xFE
+    assert gear.frames == [0xFE80, 0xFFA0, 0xFF90, 0xFF05, 0xFFA0]
+    assert not gear.errors, gear.errors

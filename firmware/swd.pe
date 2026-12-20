@@ -1,0 +1,61 @@
+; SWD host (ARM Serial Wire Debug). SWDIO = pin 0, SWCLK = pin 1 (side-set). out_base = set_base =
+; in_base = 0, out count 1, set count 2. SHIFTCTRL: out right, in right, autopull at 16.
+; One bit is 2 ticks: SWCLK = clk / (2 * CLKDIV); use CLKDIV >= 6 so the target has time to drive SWDIO
+; before the lane samples it (2 of the clocks go to the input synchronizer). The host pushes handler | arg << 8:
+;   raw:   arg = n - 1, then the bits (LSB first) in the following words: line reset, idle, JTAG-to-SWD
+;   req:   arg = request byte; sends it, turnaround, reads ACK and pushes it in bits 15:13 (1 OK, 2 WAIT, 4 FAULT)
+;   rdata: after ACK OK on a read: pushes data bits 15:0, 31:16, then parity in bit 15; turnaround
+;   wdata: after ACK OK on a write: then words data 15:0, 31:16, parity in bit 0
+;   own:   after WAIT/FAULT: takes the bus back
+; SWD clocks can stop at any point, so the lane may wait on the FIFOs mid-packet.
+.side_set 1
+top:
+    pull block side 0
+    out pc, 8 side 0
+raw:
+    set pindirs, 3 side 0
+    out x, 8 side 0
+rawb:
+    out pins, 1 side 0
+    jmp x-- rawb side 1
+    jmp top side 0
+req:
+    set pindirs, 3 side 0
+    set x, 7 side 0
+reqb:
+    out pins, 1 side 0
+    jmp x-- reqb side 1
+    set pindirs, 2 side 0
+    set x, 2 side 1
+ackb:
+    in pins, 1 side 0
+    jmp x-- ackb side 1
+    push block side 0
+    jmp top side 0
+rdata:
+    set x, 15 side 0
+rd0:
+    in pins, 1 side 0
+    jmp x-- rd0 side 1
+    push block side 0
+    set x, 15 side 0
+rd1:
+    in pins, 1 side 0
+    jmp x-- rd1 side 1
+    push block side 0
+    in pins, 1 side 0
+    nop side 1
+    push block side 0
+own:
+    set pins, 0 side 0
+    set pindirs, 3 side 0
+    jmp top side 0
+wdata:
+    out null, 8 side 0
+    set pindirs, 3 side 0
+    set x, 31 side 0
+wb:
+    out pins, 1 side 0
+    jmp x-- wb side 1
+    out pins, 1 side 0
+    jmp top side 1

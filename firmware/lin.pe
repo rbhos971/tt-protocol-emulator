@@ -1,0 +1,39 @@
+; LIN commander. TX = pin 0 (out base, set base, count 1), RX = pin 1 (in base) from the transceiver.
+; SHIFTCTRL: out right, in right. 5 ticks per bit: CLKDIV = clk / (5 * baud) (625 for 19200 at 60 MHz).
+; The host pushes handler | byte << 8:
+;   brk: break (13 dominant bits) and delimiter
+;   tx:  one byte, 8N1 (sync 0x55, protected ID, data, checksum)
+;   rx:  arg = n - 1; receives n bytes from a responder, pushes each in bits 15:8
+    set pins, 1
+    set pindirs, 1
+top:
+    pull block
+    out pc, 8
+brk:
+    set pins, 0
+    set x, 12
+bl:
+    nop [3]
+    jmp x-- bl
+    set pins, 1 [4]
+    jmp top
+tx:
+    set pins, 0 [4]
+    set x, 7
+tb:
+    out pins, 1 [3]
+    jmp x-- tb
+    set pins, 1 [4]
+    jmp top
+rx:
+    out y, 8
+rbyte:
+    wait 0 pin 0
+    set x, 7 [6]
+rb:
+    in pins, 1 [3]
+    jmp x-- rb
+    push block
+    wait 1 pin 0
+    jmp y-- rbyte
+    jmp top

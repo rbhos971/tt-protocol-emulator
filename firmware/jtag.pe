@@ -1,0 +1,24 @@
+; JTAG host. TDI = pin 0, TMS = pin 1 (out base 0, count 2), TCK = pin 2 (side-set), TDO = pin 3 (in base 3).
+; set base 0, set count 3. SHIFTCTRL: out right, in right, autopull at 16, autopush at 16.
+; TDI/TMS change with the TCK falling edge, TDO is sampled just before the rising edge.
+; The host pushes handler | arg << 8:
+;   init:  drives TMS = 1, TDI = 0, TCK = 0
+;   shift: arg = n - 1, then n (TDI, TMS) pairs, 8 clocks per word (bit 2k = TDI, 2k + 1 = TMS of clock k).
+;          Pushes the TDO bits (16 per word, first bit in bit 0), then the leftover n % 16 bits in the
+;          top of one more word: floor(n / 16) + 1 words in all.
+.side_set 1
+top:
+    pull block side 0
+    out pc, 8 side 0
+init:
+    set pins, 2 side 0
+    set pindirs, 7 side 0
+    jmp top side 0
+shift:
+    out x, 8 side 0
+sb:
+    out pins, 2 side 0
+    in pins, 1 side 1
+    jmp x-- sb side 1
+    push block side 0
+    jmp top side 0

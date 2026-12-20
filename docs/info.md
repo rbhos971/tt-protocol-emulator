@@ -44,6 +44,11 @@ Included firmware:
 | `ir_tx.pe`, `ir_rx.pe` | Infrared remote codes (NEC and others) | Carrier-modulated marks from a list of mark/space lengths; receiver measures marks and spaces for the host to decode |
 | `onewire.pe` | 1-Wire controller | Reset/presence, byte write and read; tested reading a DS18B20-style ROM with its CRC-8 |
 | `logic_analyzer.pe` | Logic analyzer | Trigger on a rising edge, 8 pins sampled every tick |
+| `swd.pe` | ARM SWD (Serial Wire Debug) host | Line reset, request/ACK, read/write data with parity, WAIT retry; tested against an ADIv5 debug port model. SWCLK up to clk/12 (5 MHz at 60 MHz) leaves the target enough time to drive SWDIO through the input synchronizer |
+| `jtag.pe` | JTAG host | One generic loop: the host gives (TDI, TMS) per clock and gets TDO back, so any TAP path works; tested with an IEEE 1149.1 TAP (IDCODE, IR/DR scans, BYPASS) |
+| `ps2.pe` | PS/2 keyboard/mouse host | Device-clocked, open drain on two pins; receives frames and sends commands with the inhibit / request-to-send sequence and the device's ack |
+| `lin.pe` | LIN commander | Break, sync, protected ID, data; receives responder answers; tested with enhanced and classic checksums |
+| `dali.pe` | DALI lighting controller | Manchester at 1200 baud in software, forward and backward frames; the receiver resyncs on every bit and tolerates the +-10% DALI timing |
 
 ## External hardware
 

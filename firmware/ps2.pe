@@ -1,0 +1,43 @@
+; PS/2 host (keyboard or mouse). CLK = pin 0, DATA = pin 1, both open drain: pins stay 0, pindir 1 pulls low.
+; in_base = 1 (DATA, so `pin 7` is CLK), out_base = 1 (count 1), set base 0 (count 2), jmp pin = 0 (CLK).
+; SHIFTCTRL: out right, in right, autopull at 16. CLKDIV for 1 us ticks (60 at 60 MHz).
+; The device clocks every bit. Received frames are pushed as start, 8 data bits, parity, stop in bits 15:5.
+; To send, the host pushes the 8 data bits and the odd parity bit, inverted (1 = pull low), LSB first;
+; the lane inhibits the clock, sends, and pushes 0x7FFF if the device acknowledged (0xFFFF if not).
+    set pins, 0
+    set pindirs, 0
+idle:
+    jmp !osre send
+    jmp pin idle
+    set x, 10
+rb:
+    wait 0 pin 7
+    in pins, 1
+    wait 1 pin 7
+    jmp x-- rb
+    push block
+    jmp idle
+send:
+    set pindirs, 1
+    set x, 3
+dl:
+    nop [31]
+    jmp x-- dl
+    set pindirs, 3
+    set pindirs, 2
+    set x, 8
+sl:
+    wait 0 pin 7
+    out pindirs, 1
+    wait 1 pin 7
+    jmp x-- sl
+    wait 0 pin 7
+    set pindirs, 0
+    wait 1 pin 7
+    out null, 7
+    mov isr, ~null
+    wait 0 pin 7
+    in pins, 1
+    wait 1 pin 7
+    push block
+    jmp idle
