@@ -71,7 +71,7 @@ With `.side_set 0` that gives `jmp` a delay of 0-3, with `.side_set 1` one side 
 - `mov isr, src` and `pull` set the respective count to 0 (ISR empty, OSR full); so does `mov osr, src`. `push` clears the ISR. A non-blocking `push` into a full RX FIFO clears the ISR and the word is lost.
 - `jmp x--` / `jmp y--` decrement whether or not the jump is taken (0 wraps to 0xFFFF).
 - Side-set is applied after the instruction's own pin write, so it wins on a pin both touch.
-- `jmp !osre` sees the TX FIFO as it is when the `jmp` executes, including a word the host pushed in the clock before.
+- `jmp !osre`, like `jmp pin`, is decided one clock before the `jmp` executes. A `jmp` fetched in that clock (CLKDIV 1 right after the previous instruction) also sees a word the host pushes in that clock; one that was already waiting (CLKDIV 2 or more, or after a delay or a stall) sees the TX FIFO as it was at the start of that clock, so a word pushed in exactly that clock is seen on the next pass. A firmware loop cannot tell this from the host being one clock later.
 
 `.wrap_target` and `.wrap` set where execution loops back to without a `jmp`. `.origin N` places a program at SRAM address N, so several programs can be loaded side by side.
 
