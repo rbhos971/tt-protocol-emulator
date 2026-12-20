@@ -13,6 +13,9 @@ Timing rules (from the ISA doc):
   Taken jmp instructions cost nothing extra.
 - jmp pin samples the pin one clock before the jmp executes; everything else samples the
   pins in the clock it executes.
+- jmp !osre is decided in the clock before it executes. If the jmp was fetched in that clock, it sees
+  the TX FIFO including a word the host pushes in that clock; if it was already waiting (CLKDIV >= 2,
+  or after a delay or a stall), it sees the FIFO as it was at the start of that clock.
 - The lane sees the shared flags through a register: q(t+1) = flags(t) & ~own_clear(t).
 """
 
@@ -75,6 +78,8 @@ class Lane:
         self.flags = 0
         self.q = 0
         self.clock = 0
+        self.loaded = 0                    # clock in which the current instruction was fetched
+        self.ntx_start = [0, 0]            # TX FIFO depth at the start of the previous / this clock
 
     # --- helpers -------------------------------------------------------------
     def next_seq(self, p):
@@ -99,6 +104,7 @@ class Lane:
         """Advance one clock. pins = synchronized pin input this clock, pins_prev = last clock's.
         The host's FIFO push/pop in this clock land at its end (a push into a full FIFO is dropped)."""
         tx_full0, rx_empty0 = len(self.txf) >= 8, not self.rxf
+        self.ntx_start = [self.ntx_start[1], len(self.txf)]
         c = self.clock
         self.clock += 1
         iset = iclr = 0
@@ -106,7 +112,9 @@ class Lane:
             d = max(self.clkdiv, 1)
             tick = (c - 1) % d == 0
             was_valid = self.valid
-            self.valid = True              # a refill (if pending) happens this clock
+            if not was_valid:
+                self.loaded = c            # the refill fetches this clock
+            self.valid = True
             if tick:
                 if self.dly:
                     self.dly -= 1
@@ -134,8 +142,12 @@ class Lane:
         if op == 0:
             cond = (w >> 8) & 7
             xv, yv = self.x, self.y
+            if self.loaded == self.clock - 2:
+                osre = self.osre()
+            else:
+                osre = (self.osc < self.pull_th) or (self.autopull and self.ntx_start[0] > 0)
             c = [True, xv == 0, xv != 0, yv == 0, yv != 0,
-                 bool((pins_prev >> self.jmp_pin) & 1), self.osre(), xv != yv][cond]
+                 bool((pins_prev >> self.jmp_pin) & 1), osre, xv != yv][cond]
             if cond == 2:
                 s["x"] = (xv - 1) & M16
             if cond == 4:
@@ -261,6 +273,7 @@ class Lane:
                 self.valid = False
             else:
                 self.pc = nxt
+                self.loaded = self.clock - 1
         else:
             iset = iclr = 0
         if side is not None:

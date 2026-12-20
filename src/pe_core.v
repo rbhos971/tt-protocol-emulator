@@ -630,10 +630,11 @@ module pe_core #(
   wire txf_empty_n = txf_empty ? !txf_push : (txf_one && txf_pop && !txf_push);
   wire stuff_due_n = (lc_stuff == 2'd1) ? (tx_run_n == 3'd6) : (lc_stuff == 2'd2) ? (tx_run_n == 3'd5) : 1'b0;
   wire app_avail_n = app_en && !app_clear && (!app_used_n || app_rem_n != 6'd0);
+  wire osre_c = (osr_cnt < pull_th) || (autopull && (!txf_empty || app_avail)) || tx_stuff_due;
   wire osre_n = (osc_n < pull_th) || (autopull && (!txf_empty_n || app_avail_n)) || stuff_due_n;
   wire jpin = pins_in[jmp_pin];
   wire [7:0] fa_adv = succ({imem_rdata[15:13], imem_rdata[10:0]}, fpc, x_n == 16'd0, x_n != 16'd0, y_n == 16'd0, y_n != 16'd0, jpin, osre_n, x_n != y_n, wrap_top, wrap_bot);
-  wire [7:0] fa_hold = succ({ir[15:13], ir[10:0]}, pc, x == 16'd0, x != 16'd0, y == 16'd0, y != 16'd0, jpin, osre_n, x != y, wrap_top, wrap_bot);
+  wire [7:0] fa_hold = succ({ir[15:13], ir[10:0]}, pc, x == 16'd0, x != 16'd0, y == 16'd0, y != 16'd0, jpin, osre_c, x != y, wrap_top, wrap_bot);
   wire [7:0] fa = redirect ? jtarget : adv ? fa_adv : ir_v ? fa_hold : fpc;
   assign imem_addr = fa;
 
