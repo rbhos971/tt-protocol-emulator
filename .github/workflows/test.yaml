@@ -31,10 +31,19 @@ jobs:
           # make will return success even if the tests fail, so check results.xml for failed tests
           python -m cocotb_tools.check_results results.xml
 
+      - name: Fuzz against the reference model
+        run: |
+          cd test
+          # a new seed on every run; a failure prints the seed and case number to replay
+          COCOTB_RESULTS_FILE=fuzz_results.xml make -f Makefile.fuzz FUZZ_N=1500 FUZZ_SEED=${{ github.run_number }}
+          python -m cocotb_tools.check_results fuzz_results.xml
+
       - name: Test Summary
         uses: test-summary/action@v2.6
         with:
-          paths: "test/results.xml"
+          paths: |
+            test/results.xml
+            test/fuzz_results.xml
         if: always()
 
       - name: upload waveform and test results
@@ -45,4 +54,5 @@ jobs:
           path: |
             test/tb.fst
             test/results.xml
+            test/fuzz_results.xml
             test/output/*

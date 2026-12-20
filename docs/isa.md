@@ -52,6 +52,27 @@ With `.side_set 0` that gives `jmp` a delay of 0-3, with `.side_set 1` one side 
 
 `nop` assembles to `mov y, y`.
 
+### Operand encodings and exact semantics
+
+| Field | Encoding |
+|---|---|
+| `in` source `[7:5]` | 0 pins, 1 x, 2 y, 3-5 null, 6 isr, 7 osr |
+| `out` destination `[7:5]` | 0 pins, 1 x, 2 y, 3 null, 4 pindirs, 5 pc, 6-7 null |
+| `mov` destination `[7:5]` | 0 pins, 1 x, 2 y, 3 isr, 4 osr, 5 pindirs, 6 pc, 7 crc |
+| `mov` source `[2:0]` | 0 pins, 1 x, 2 y, 3 isr, 4 osr, 5 null, 6 crc, 7 status |
+| `mov` op `[4:3]` | 0 none, 1 invert, 2 bit-reverse, 3 none (with source crc: the low half) |
+| `set` destination `[7:5]` | 0 pins, 1 x, 2 y, 3 coder, 4 pindirs, 5-7 none |
+
+- **Bit counts.** A count of 0 or more than 16 in `in`/`out` means 16. The shift counters saturate at 16.
+- **Pins.** Reading pins gives bit k = pin `base + k` (mod 8) in bits 7:0, zeros above. Writing pins or pindirs puts bit k of the value on pin `base + k` for k below the count (out_count for `out` and `mov`, set_count for `set`). `set x`/`set y` zero-extend the 5-bit value.
+- **Shifting.** `in` left: `isr = isr << n | data`; right: `isr = isr >> n | data << (16 - n)`. `out` right takes the low n bits (`osr >>= n`); left takes the top n bits (`osr <<= n`).
+- **Autopush** happens in the same instruction as the `in` that brings the count to `push_th`: the pushed word includes the new bits, and the ISR and its count clear. If the RX FIFO is full the `in` stalls without shifting.
+- **Autopull** happens at the start of an `out` that finds the OSR count at `pull_th`: the `out` shifts from the fresh FIFO word (its count restarts at n). With the TX FIFO empty the `out` stalls (unless an append is due).
+- `mov isr, src` and `pull` set the respective count to 0 (ISR empty, OSR full); so does `mov osr, src`. `push` clears the ISR. A non-blocking `push` into a full RX FIFO clears the ISR and the word is lost.
+- `jmp x--` / `jmp y--` decrement whether or not the jump is taken (0 wraps to 0xFFFF).
+- Side-set is applied after the instruction's own pin write, so it wins on a pin both touch.
+- `jmp !osre` sees the TX FIFO as it is when the `jmp` executes, including a word the host pushed in the clock before.
+
 `.wrap_target` and `.wrap` set where execution loops back to without a `jmp`. `.origin N` places a program at SRAM address N, so several programs can be loaded side by side.
 
 ## Configuration registers

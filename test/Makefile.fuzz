@@ -1,0 +1,18 @@
+# Differential fuzzing of one lane against the Python reference model (RTL only).
+# make -f Makefile.fuzz FUZZ_N=500 FUZZ_SEED=7
+
+SIM ?= icarus
+TOPLEVEL_LANG ?= verilog
+SRC_DIR = $(PWD)/../src
+SIM_BUILD = sim_build/fuzz
+COMPILE_ARGS += -I$(SRC_DIR)
+VERILOG_SOURCES = $(SRC_DIR)/pe_core.v $(SRC_DIR)/fifo.v $(PWD)/tb_fuzz.v
+TOPLEVEL = tb_fuzz
+COCOTB_TEST_MODULES = test_fuzz
+FUZZ_N ?= 200
+FUZZ_SEED ?= 1
+FUZZ_CYCLES ?= 300
+FUZZ_ONLY ?= -1
+export FUZZ_N FUZZ_SEED FUZZ_CYCLES FUZZ_ONLY
+
+include $(shell cocotb-config --makefiles)/Makefile.sim
