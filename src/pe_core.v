@@ -605,6 +605,8 @@ module pe_core #(
     input [13:0] w;
     input [7:0] p;
     input x0, xnz, y0, ynz, pin, osre, xney;
+    input [7:0] wt;
+    input [7:0] wb;
     reg c;
     begin
       case (w[10:8])
@@ -618,7 +620,7 @@ module pe_core #(
         default: c = xney;
       endcase
       if (w[13:11] == 3'd0 && c) succ = w[7:0];
-      else succ = (p == wrap_top) ? wrap_bot : p + 8'd1;
+      else succ = (p == wt) ? wb : p + 8'd1;
     end
   endfunction
 
@@ -628,11 +630,11 @@ module pe_core #(
   wire txf_empty_n = txf_empty ? !txf_push : (txf_one && txf_pop && !txf_push);
   wire stuff_due_n = (lc_stuff == 2'd1) ? (tx_run_n == 3'd6) : (lc_stuff == 2'd2) ? (tx_run_n == 3'd5) : 1'b0;
   wire app_avail_n = app_en && !app_clear && (!app_used_n || app_rem_n != 6'd0);
-  wire osre_n = (osc_n < pull_th) || (autopull && (!txf_empty_n || app_avail_n)) || stuff_due_n;
   wire osre_c = (osr_cnt < pull_th) || (autopull && (!txf_empty || app_avail)) || tx_stuff_due;
+  wire osre_n = (osc_n < pull_th) || (autopull && (!txf_empty_n || app_avail_n)) || stuff_due_n;
   wire jpin = pins_in[jmp_pin];
-  wire [7:0] fa_adv = `ifdef SYNTHESIS succ( `else succ_w(wrap_top, wrap_bot, `endif {imem_rdata[15:13], imem_rdata[10:0]}, fpc, x_n == 16'd0, x_n != 16'd0, y_n == 16'd0, y_n != 16'd0, jpin, osre_n, x_n != y_n);
-  wire [7:0] fa_hold = `ifdef SYNTHESIS succ( `else succ_w(wrap_top, wrap_bot, `endif {ir[15:13], ir[10:0]}, pc, x == 16'd0, x != 16'd0, y == 16'd0, y != 16'd0, jpin, osre_c, x != y);
+  wire [7:0] fa_adv = succ({imem_rdata[15:13], imem_rdata[10:0]}, fpc, x_n == 16'd0, x_n != 16'd0, y_n == 16'd0, y_n != 16'd0, jpin, osre_n, x_n != y_n, wrap_top, wrap_bot);
+  wire [7:0] fa_hold = succ({ir[15:13], ir[10:0]}, pc, x == 16'd0, x != 16'd0, y == 16'd0, y != 16'd0, jpin, osre_c, x != y, wrap_top, wrap_bot);
   wire [7:0] fa = redirect ? jtarget : adv ? fa_adv : ir_v ? fa_hold : fpc;
   assign imem_addr = fa;
 
@@ -837,30 +839,4 @@ module pe_core #(
 
   wire _unused = &{rxf_one, pinctrl[15:14], shiftctrl[15:14], pinctrl2[15:12], 1'b0};
 
-`ifndef SYNTHESIS
-  // simulation only: succ() with the wrap bounds as arguments, so a continuous assignment
-  // re-evaluates when EXECCTRL changes (synthesis sees succ() and is unaffected)
-  function [7:0] succ_w;
-    input [7:0] wt;
-    input [7:0] wb;
-    input [13:0] w;
-    input [7:0] p;
-    input x0, xnz, y0, ynz, pin, osre, xney;
-    reg c;
-    begin
-      case (w[10:8])
-        3'd0: c = 1'b1;
-        3'd1: c = x0;
-        3'd2: c = xnz;
-        3'd3: c = y0;
-        3'd4: c = ynz;
-        3'd5: c = pin;
-        3'd6: c = osre;
-        default: c = xney;
-      endcase
-      if (w[13:11] == 3'd0 && c) succ_w = w[7:0];
-      else succ_w = (p == wt) ? wb : p + 8'd1;
-    end
-  endfunction
-`endif
 endmodule
