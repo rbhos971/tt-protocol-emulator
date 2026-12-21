@@ -4,8 +4,8 @@ A programmable protocol emulator. Instead of fixed UART/SPI/I2C blocks, the chip
 
 - **Lane core (x4):** runs programs of up to 256 16-bit instructions straight from an IHP SRAM macro. Instructions: `jmp`, `wait`, `in`, `out`, `push`/`pull`, `mov`, `set`, `irq`, with per-instruction delay and side-set, a clock divider, a shift-in and a shift-out register with autopush/autopull, and 8-deep TX/RX FIFOs.
 - **Host port:** an SPI target on `ui[0..2]`/`uo[7]` lets a host (the RP2350 on the demo board) load programs, write config registers, start/stop the core, and exchange data through the FIFOs. A fast 4-bit parallel port on `ui[7:3]`/`uo[4:0]` streams FIFO data at over 10x the SPI rate for fast protocols such as 10BASE-T.
-- **CRC unit:** a 32-bit CRC register with a programmable polynomial that updates as bits shift through `in` or `out`, so firmware can generate or check CAN, USB, Ethernet and other CRCs at wire speed. It can append the CRC to the outgoing data by itself when the TX FIFO runs dry.
-- **Line coder:** NRZI, USB and CAN bit stuffing/destuffing, Manchester encode/decode with clock recovery, NRZ clock recovery on lanes 0 and 1 (resync on every edge, programmable sample point) with hardware destuffing, USB SE0 detection and a CAN bus monitor, and differential output on the pin path, so the same lane can speak line-coded protocols.
+- **CRC unit:** a CRC register with a programmable polynomial (up to 32 bits on lanes 0 and 1, 16 bits on lanes 2 and 3) that updates as bits shift through `in` or `out`, so firmware can generate or check CAN, USB, Ethernet and other CRCs at wire speed. It can append the CRC to the outgoing data by itself when the TX FIFO runs dry.
+- **Line coder:** NRZI, USB and CAN bit stuffing/destuffing, Manchester encode/decode with clock recovery, NRZ clock recovery on every lane (resync on every edge, programmable sample point) with hardware destuffing, USB SE0 detection and a CAN bus monitor, and differential output on the pin path, so the same lane can speak line-coded protocols.
 - **Shared flags:** 8 flags that every lane and the host can set, clear and wait on (`irq`, `wait irq`), so lanes can hand off work or start together in the same clock.
 - **Program SRAM:** one IHP 256x16 SRAM macro per lane. Several programs can be loaded at once and started by address (`33 addr`), so the chip can switch protocols without reloading.
 
@@ -29,7 +29,7 @@ Included firmware:
 | `crc_bytes.pe` | CRC over a byte stream | Uses the CRC unit; any polynomial up to 32 bits |
 | `usb_ls_tx.pe` | Low-speed USB packet transmitter | SYNC, PID, data, on-chip CRC16, NRZI, bit stuffing, differential D-/D+, EOP; every bit exactly 40 clocks at 60 MHz |
 | `usb_ls_rx.pe` | Low-speed USB packet receiver | NRZI decode, destuffing, SE0/EOP detection, CRC16 residue check |
-| `usb_ls_tx_48mhz.pe`, `usb_ls_rx_48mhz.pe` | Low-speed USB at a 48 MHz clock | 32 clocks per bit; 48 MHz is inside the guaranteed (slow-corner) 50 MHz |
+| `usb_ls_tx_48mhz.pe`, `usb_ls_rx_48mhz.pe` | Low-speed USB at a 48 MHz clock | 32 clocks per bit; 48 MHz is well inside the guaranteed (slow-corner) 66 MHz |
 | `manchester_tx.pe` | 10BASE-T Manchester transmitter | 6 clocks per bit at 60 MHz, differential TD+/TD-, TP_IDL-style end of frame; 9 instructions |
 | `ethernet_tx.pe` | 10BASE-T transmitter | Normal link pulses every 15.3 ms while idle, preamble and SFD made on chip, FCS (CRC-32) appended by the CRC unit with no gap; 27 instructions |
 | `ethernet_rx.pe` | 10BASE-T frame receiver | Finds the SFD, returns the frame bytes and the CRC-32 residue for an on-chip FCS check; 20 instructions |
