@@ -1,7 +1,8 @@
 `default_nettype none
 
 module pe_core #(
-    parameter RCV = 1
+    parameter RCV = 1,
+    parameter CRC32 = 1
 ) (
     input wire clk,
     input wire rst_n,
@@ -56,7 +57,7 @@ module pe_core #(
   wire [3:0] out_cnt = pinctrl2[3:0];
   wire [3:0] set_cnt = pinctrl2[7:4];
   wire [2:0] jmp_pin = pinctrl2[10:8];
-  wire crc32 = crcsrc[2];
+  wire crc32 = (CRC32 != 0) && crcsrc[2];
   wire app_en = crcsrc[3];
   wire app_inv = crcsrc[4];
   wire [5:0] app_len = crcsrc[10:5];

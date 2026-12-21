@@ -3922,3 +3922,20 @@ async def test_dali_controller(dut):
     assert await fwd(0xFFA0, True) == 0xFE
     assert gear.frames == [0xFE80, 0xFFA0, 0xFF90, 0xFF05, 0xFFA0]
     assert not gear.errors, gear.errors
+
+
+@cocotb.test()
+async def test_usb_fs_rx_lanes_2_3(dut):
+    """Clock recovery works on every lane: full-speed USB receive on lanes 2 and 3 (sender 0.8% off)."""
+    host = Host(dut, half=4)
+    await reset(dut)
+    set_in(dut, 3, 1)
+    for lane in (2, 3):
+        await usb_fs_rx_setup(host, lane=lane)
+        rx = cocotb.start_soon(usb_receive(host, lane=lane))
+        await usb_drive_schedule(dut, PID_DATA0, [0x7E, 0xFF, 0x3F], [5] * 12 + [6] + [5] * 12)
+        got, crc = await rx
+        assert got == usb_packet_bytes(PID_DATA0, [0x7E, 0xFF, 0x3F]), f"lane {lane}: {[hex(b) for b in got]}"
+        assert crc == 0x800D, f"lane {lane}: CRC residue {crc:#06x}"
+        await host.halt(lane)
+        await ClockCycles(dut.clk, 40)
