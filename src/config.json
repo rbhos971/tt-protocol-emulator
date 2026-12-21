@@ -23,6 +23,12 @@
   "CLOCK_PERIOD": 16,
 
   "//": "Hold slack margin - Increase them in case you are getting hold violations.",
+  "//": "Repair: a real max-slew limit (the SDCs only set_max_transition when this is set; without it,",
+  "//": "weak gates drove long wires at 2.5 ns slew) and some setup margin for the resizer to aim at.",
+  "MAX_TRANSITION_CONSTRAINT": 1.0,
+  "PL_RESIZER_SETUP_SLACK_MARGIN": 0.3,
+  "GRT_RESIZER_SETUP_SLACK_MARGIN": 0.2,
+
   "PL_RESIZER_HOLD_SLACK_MARGIN": 0.1,
   "GRT_RESIZER_HOLD_SLACK_MARGIN": 0.05,
 
