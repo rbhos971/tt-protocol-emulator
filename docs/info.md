@@ -29,7 +29,7 @@ Included firmware:
 | `crc_bytes.pe` | CRC over a byte stream | Uses the CRC unit; any polynomial up to 32 bits |
 | `usb_ls_tx.pe` | Low-speed USB packet transmitter | SYNC, PID, data, on-chip CRC16, NRZI, bit stuffing, differential D-/D+, EOP; every bit exactly 40 clocks at 60 MHz |
 | `usb_ls_rx.pe` | Low-speed USB packet receiver | NRZI decode, destuffing, SE0/EOP detection, CRC16 residue check |
-| `usb_ls_tx_48mhz.pe`, `usb_ls_rx_48mhz.pe` | Low-speed USB at a 48 MHz clock | 32 clocks per bit; 48 MHz is inside the guaranteed (slow-corner) 50 MHz |
+| `usb_ls_tx_48mhz.pe`, `usb_ls_rx_48mhz.pe` | Low-speed USB at a 48 MHz clock | 32 clocks per bit; 48 MHz is well inside the guaranteed (slow-corner) 66 MHz |
 | `manchester_tx.pe` | 10BASE-T Manchester transmitter | 6 clocks per bit at 60 MHz, differential TD+/TD-, TP_IDL-style end of frame; 9 instructions |
 | `ethernet_tx.pe` | 10BASE-T transmitter | Normal link pulses every 15.3 ms while idle, preamble and SFD made on chip, FCS (CRC-32) appended by the CRC unit with no gap; 27 instructions |
 | `ethernet_rx.pe` | 10BASE-T frame receiver | Finds the SFD, returns the frame bytes and the CRC-32 residue for an on-chip FCS check; 20 instructions |
