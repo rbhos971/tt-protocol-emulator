@@ -1,4 +1,4 @@
-# Signoff: 60 MHz (16.667 ns), the guaranteed clock.
+# Signoff: 66 MHz (15.15 ns), the guaranteed clock.
 # Copy of LibreLane 3.1.0rc1 scripts/base.sdc with the clock period fixed.
 set clock_name __VIRTUAL_CLK__
 set port_args ""
@@ -40,10 +40,10 @@ if { [info exists ::env(CLOCK_PORT)] && $::env(CLOCK_PORT) ne "" } {
     set all_inputs_wo_clk [all_inputs]
     set all_inputs_wo_clk_rst $all_inputs_wo_clk
 }
-create_clock {*}$port_args -name $clock_name -period 16.667
+create_clock {*}$port_args -name $clock_name -period 15.15
 
-set input_delay_value [expr 16.667 * $::env(IO_DELAY_CONSTRAINT) / 100]
-set output_delay_value [expr 16.667 * $::env(IO_DELAY_CONSTRAINT) / 100]
+set input_delay_value [expr 15.15 * $::env(IO_DELAY_CONSTRAINT) / 100]
+set output_delay_value [expr 15.15 * $::env(IO_DELAY_CONSTRAINT) / 100]
 puts "\[INFO] Setting output delay to: $output_delay_value"
 puts "\[INFO] Setting input delay to: $input_delay_value"
 

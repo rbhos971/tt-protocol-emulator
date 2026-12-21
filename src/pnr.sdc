@@ -1,4 +1,4 @@
-# Implementation: over-constrained to 15.5 ns so placement, resizing and routing leave margin.
+# Implementation: over-constrained to 14.0 ns so placement, resizing and routing leave margin.
 # Copy of LibreLane 3.1.0rc1 scripts/base.sdc with the clock period fixed.
 set clock_name __VIRTUAL_CLK__
 set port_args ""
@@ -40,10 +40,10 @@ if { [info exists ::env(CLOCK_PORT)] && $::env(CLOCK_PORT) ne "" } {
     set all_inputs_wo_clk [all_inputs]
     set all_inputs_wo_clk_rst $all_inputs_wo_clk
 }
-create_clock {*}$port_args -name $clock_name -period 15.5
+create_clock {*}$port_args -name $clock_name -period 14.0
 
-set input_delay_value [expr 15.5 * $::env(IO_DELAY_CONSTRAINT) / 100]
-set output_delay_value [expr 15.5 * $::env(IO_DELAY_CONSTRAINT) / 100]
+set input_delay_value [expr 14.0 * $::env(IO_DELAY_CONSTRAINT) / 100]
+set output_delay_value [expr 14.0 * $::env(IO_DELAY_CONSTRAINT) / 100]
 puts "\[INFO] Setting output delay to: $output_delay_value"
 puts "\[INFO] Setting input delay to: $input_delay_value"
 
