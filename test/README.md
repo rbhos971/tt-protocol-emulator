@@ -1,47 +1,42 @@
-# Sample testbench for a Tiny Tapeout project
+# Tests
 
-This is a sample testbench for a Tiny Tapeout project. It uses [cocotb](https://docs.cocotb.org/en/stable/) to drive the DUT and check the outputs.
-See below to get started or for more information, check the [website](https://tinytapeout.com/hdl/testing/).
+cocotb testbenches for the protocol emulator, run with Icarus Verilog. The approach and results are in [docs/verification.md](../docs/verification.md).
 
-## Setting up
+| File | What |
+|---|---|
+| `test.py` | 81 tests: every firmware against a model of the device or bus it talks to (UART, SPI, I2C, USB, 10BASE-T, CAN, SWD, JTAG, PS/2, LIN, DALI, 1-Wire, ...), plus directed tests of the core (pipeline hazards, computed jumps, CRC, line coder, shared flags, four lanes, GPIO priority) |
+| `test_driver.py` | 4 tests that run the real host driver (`host/protoemu.py`) against the RTL |
+| `pe_model.py` | Clock-accurate reference model of one lane, written from `docs/isa.md` |
+| `test_fuzz.py`, `tb_fuzz.v`, `Makefile.fuzz` | Differential fuzzing: random programs, configs, pin stimulus and host traffic on one lane, compared with the model every clock |
+| `tb.v`, `Makefile` | Top-level testbench (the Tiny Tapeout `tt_um` wrapper with the SRAM model) |
 
-1. Edit [Makefile](Makefile) and modify `PROJECT_SOURCES` to point to your Verilog files.
-2. Edit [tb.v](tb.v) and replace `tt_um_example` with your module name.
-
-## How to run
-
-To run the RTL simulation:
+## Running
 
 ```sh
-make -B
+pip install -r requirements.txt
+
+make                                   # 85 RTL tests (test.py and test_driver.py)
+make TESTCASE=test_can_arbitration     # one test
+make -f Makefile.fuzz                  # fuzzing, defaults FUZZ_N=200 FUZZ_SEED=1 FUZZ_CYCLES=300
+make -f Makefile.fuzz FUZZ_N=3000 FUZZ_SEED=7
 ```
 
-To run gatelevel simulation, first harden your project and copy `../runs/wokwi/results/final/verilog/gl/{your_module_name}.v` to `gate_level_netlist.v`.
+A fuzzing failure prints the seed, case number, the fields that diverged and the program around both program counters. Replay a single case with a clock-by-clock trace:
 
-Then run:
+```sh
+make -f Makefile.fuzz FUZZ_N=<case+1> FUZZ_SEED=<seed> FUZZ_ONLY=<case>
+```
+
+Use the same `FUZZ_CYCLES` as the failing run, since the pin stimulus depends on it.
+
+## Gate-level simulation
+
+CI runs the full suite on the routed netlist after every chip build. To run it locally, harden the project, copy the gate-level netlist to `gate_level_netlist.v` here, then:
 
 ```sh
 make -B GATES=yes
 ```
 
-If you wish to save the waveform in VCD format instead of FST format, edit tb.v to use `$dumpfile("tb.vcd");` and then run:
+## Waveforms
 
-```sh
-make -B FST=
-```
-
-This will generate `tb.vcd` instead of `tb.fst`.
-
-## How to view the waveform file
-
-Using GTKWave
-
-```sh
-gtkwave tb.fst tb.gtkw
-```
-
-Using Surfer
-
-```sh
-surfer tb.fst
-```
+`tb.v` writes `tb.fst`. Open it with `gtkwave tb.fst tb.gtkw` or `surfer tb.fst`.

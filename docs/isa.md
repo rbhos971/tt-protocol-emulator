@@ -1,4 +1,4 @@
-# Protocol emulator: v6 ISA and host interface
+# Protocol emulator: instruction set and host interface
 
 ## Overview
 

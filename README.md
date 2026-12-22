@@ -1,42 +1,62 @@
-![](../../workflows/gds/badge.svg) ![](../../workflows/docs/badge.svg) ![](../../workflows/test/badge.svg) ![](../../workflows/fpga/badge.svg)
+![](../../workflows/gds/badge.svg) ![](../../workflows/docs/badge.svg) ![](../../workflows/test/badge.svg)
 
-# Tiny Tapeout Verilog Project Template
+# Programmable protocol emulator
 
-- [Read the documentation for project](docs/info.md)
+An open-source ASIC that speaks wire protocols in firmware. Four small cores ("lanes"), each with its own program SRAM, bit-bang protocols on 8 shared GPIO pins. A new protocol is a new program, usually 10 to 40 instructions, not a new chip.
 
-## What is Tiny Tapeout?
+Built for the [Jane Street protocol emulator ASIC competition](https://blog.janestreet.com/protocol-emulator-asic-competition/) on Tiny Tapeout, IHP SG13 CMOS5L (130 nm), 8x4 tiles.
 
-Tiny Tapeout is an educational project that aims to make it easier and cheaper than ever to get your digital and analog designs manufactured on a real chip.
+## Highlights
 
-To learn more and get started, visit https://tinytapeout.com.
+- **30 firmware programs covering 17 protocols, all tested against device models:** UART, SPI and I2C (controller and target), low- and full-speed USB, 10BASE-T Ethernet frames with on-chip FCS, CAN 2.0A with arbitration, SWD, JTAG, PS/2, LIN, DALI, 1-Wire, WS2812, DMX512, NEC infrared, MIDI, and a logic analyzer.
+- **Four lanes at once,** each with its own 256-instruction SRAM, FIFOs, CRC unit and line coder. Eight shared flags let lanes start together or hand off work in hardware.
+- **A timing-first instruction set.** One instruction per tick, with per-instruction delays and side-set. SPI mode 0 is 2 instructions, UART TX is 8, full-speed USB TX is 13.
+- **Generic hardware assists** where firmware can't keep up at 60 MHz: a CRC unit for any polynomial (up to 32 bits) that can append the CRC by itself, USB/CAN bit stuffing, NRZI, Manchester, and NRZ clock recovery on every lane.
+- **Protocols it wasn't designed for.** SWD, JTAG, PS/2, LIN and DALI were added after the hardware was finished, as firmware only.
+- **Verified three ways:** protocol models written from the specs, a clock-accurate reference model of the core fuzzed against the RTL (it found two real bugs), and mutation testing to prove the tests catch bugs. The full suite also runs on the gate-level netlist.
+- **Guaranteed 66 MHz** in the slow corner (72.9 MHz measured). The demo board runs it at 60 MHz.
 
-## Set up your Verilog project
+## Documentation
 
-1. Add your Verilog files to the `src` folder.
-2. Edit the [info.yaml](info.yaml) and update information about your project, paying special attention to the `source_files` and `top_module` properties. If you are upgrading an existing Tiny Tapeout project, check out our [online info.yaml migration tool](https://tinytapeout.github.io/tt-yaml-upgrade-tool/).
-3. Edit [docs/info.md](docs/info.md) and add a description of your project.
-4. Adapt the testbench to your design. See [test/README.md](test/README.md) for more information.
+| Document | Contents |
+|---|---|
+| [docs/architecture.md](docs/architecture.md) | How the chip is built and why: lanes, the two-stage fetch, hardware assists, host interface, physical design, limitations |
+| [docs/isa.md](docs/isa.md) | Instruction set, operand encodings, config registers, CRC unit, line coder, host SPI commands, fast port |
+| [docs/writing_firmware.md](docs/writing_firmware.md) | Writing protocols, by example, and the protocols added after the hardware was frozen |
+| [docs/verification.md](docs/verification.md) | Verification approach and results, timing closure, and how AI tools were used |
+| [docs/info.md](docs/info.md) | Tiny Tapeout datasheet page: how to test, the firmware list, external hardware |
+| [host/README.md](host/README.md) | Host driver for the RP2350 (MicroPython) and PC |
 
-The GitHub action will automatically build the ASIC files using [LibreLane](https://www.zerotoasiccourse.com/terminology/librelane/).
+## Quick start
 
-## Enable GitHub actions to build the results page
+```sh
+# assemble a program
+python3 tools/peasm.py firmware/uart_tx.pe
 
-- [Enabling GitHub Pages](https://tinytapeout.com/faq/#my-github-action-is-failing-on-the-pages-part)
+# run the tests (cocotb + Icarus Verilog)
+cd test
+make                          # 85 protocol, core and host-driver tests
+make -f Makefile.fuzz         # differential fuzzing against the reference model
+```
 
-## Resources
+On the demo board, copy `host/protoemu.py` and `host/fw_images.py` to the RP2350 and run `host/examples/demo_board.py`.
 
-- [FAQ](https://tinytapeout.com/faq/)
-- [Digital design lessons](https://tinytapeout.com/digital_design/)
-- [Learn how semiconductors work](https://tinytapeout.com/siliwiz/)
-- [Join the community](https://tinytapeout.com/discord)
-- [Build your design locally](https://www.tinytapeout.com/guides/local-hardening/)
+## Repository
 
-## What next?
+| Path | Contents |
+|---|---|
+| `src/` | RTL: `project.v` (top, GPIO mux, shared flags), `pe_core.v` (lane), `host_if.v` (SPI host interface), `fastport.v`, `fifo.v`; flow config and SDCs |
+| `firmware/` | Protocol programs (`.pe` assembly) |
+| `tools/` | Assembler (`peasm.py`) and image builder |
+| `host/` | Host driver and generated firmware images |
+| `test/` | cocotb testbenches, protocol models, reference model and fuzzer |
 
-- [Submit your design to the next shuttle](https://app.tinytapeout.com/).
-- Edit [this README](README.md) and explain your design, how it works, and how to test it.
-- Share your project on your social network of choice:
-  - LinkedIn [#tinytapeout](https://www.linkedin.com/search/results/content/?keywords=%23tinytapeout) [@TinyTapeout](https://www.linkedin.com/company/100708654/)
-  - Mastodon [#tinytapeout](https://chaos.social/tags/tinytapeout) [@matthewvenn](https://chaos.social/@matthewvenn)
-  - X (formerly Twitter) [#tinytapeout](https://twitter.com/hashtag/tinytapeout) [@tinytapeout](https://twitter.com/tinytapeout)
-  - Bluesky [@tinytapeout.com](https://bsky.app/profile/tinytapeout.com)
+## Status
+
+| | |
+|---|---|
+| Area | 556,908 um2 (57.7% utilization), 4 IHP SRAM macros |
+| Timing | 72.9 / 112.1 / 162.7 MHz (slow / typical / fast), signed off at 66 MHz |
+| Checks | GDS, DRC, LVS, precheck and gate-level tests pass in CI |
+
+Licensed under Apache 2.0 (see [LICENSE](LICENSE)).
